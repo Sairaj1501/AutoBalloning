@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+from .models import JobRecord
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+STORAGE_DIR = BASE_DIR / "storage"
+UPLOADS_DIR = STORAGE_DIR / "uploads"
+OUTPUTS_DIR = STORAGE_DIR / "outputs"
+JOBS_DIR = STORAGE_DIR / "jobs"
+
+
+def ensure_storage_dirs() -> None:
+    for d in (STORAGE_DIR, UPLOADS_DIR, OUTPUTS_DIR, JOBS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def get_upload_path(job_id: str, filename: str) -> Path:
+    ensure_storage_dirs()
+    job_upload_dir = UPLOADS_DIR / job_id
+    job_upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name
+    return job_upload_dir / safe_name
+
+
+def get_output_dir(job_id: str) -> Path:
+    ensure_storage_dirs()
+    out_dir = OUTPUTS_DIR / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def save_job(job: JobRecord) -> None:
+    ensure_storage_dirs()
+    job_file = JOBS_DIR / f"{job.job_id}.json"
+    job_file.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+
+
+def load_job(job_id: str) -> Optional[JobRecord]:
+    job_file = JOBS_DIR / f"{job_id}.json"
+    if not job_file.exists():
+        return None
+    return JobRecord.model_validate_json(job_file.read_text(encoding="utf-8"))
+
+
+def list_jobs() -> List[JobRecord]:
+    ensure_storage_dirs()
+    jobs: List[JobRecord] = []
+    for f in JOBS_DIR.glob("*.json"):
+        try:
+            jobs.append(JobRecord.model_validate_json(f.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    jobs.sort(key=lambda j: j.created_at, reverse=True)
+    return jobs
