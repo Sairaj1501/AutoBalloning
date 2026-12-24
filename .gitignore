@@ -6,9 +6,8 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Frontend / Node
+# Frontend / Node (keep pre-built frontend/dist tracked so target machines need no Node.js)
 node_modules/
-frontend/dist/
 
 # Local ABB engineering PDFs, job records, and generated outputs
 storage/
