@@ -16,6 +16,12 @@ class PageType(str, Enum):
 class DetectionType(str, Enum):
     DIMENSION = "Dim"
     TOLERANCE = "Tol"
+    SURFACE_ROUGHNESS = "Roughness"
+    SPECIAL_NOTE = "Note"
+    MATERIAL = "Material"
+    SURFACE_CODE = "SurfaceCode"
+    SURFACE_TREATMENT = "Surface"
+    GDT = "GD&T"
 
 
 class DetectionStatus(str, Enum):
@@ -106,37 +112,76 @@ class DetectionItem(BaseModel):
     id: str
     balloon_no: str = ""
     type: DetectionType = DetectionType.DIMENSION
-    subtype: str = "linear"  # linear, diameter, radius, angular, slot, chamfer, thread, gdt, datum, note
+    subtype: str = "linear"  # linear, diameter, radius, angular, slot, chamfer, thread, roughness, note, material, surface_treatment, gdt
     category: str = "Valid linear dimension"
+    parameter: str = ""
+    specification: str = ""
+    applicable_general_tolerance: str = ""
+    checking_method: str = ""
     page_number: int = 1
     raw_text: str
     nominal: str = ""
-    tolerance: str = "Not specified"
-    min_limit: str = "Not specified"
-    max_limit: str = "Not specified"
-    classification: str = "Not specified"
-    zone: str = "Not specified"
+    tolerance: str = ""
+    min_limit: str = ""
+    max_limit: str = ""
+    classification: str = ""
+    zone: str = ""
     unit: str = "mm"
     bbox: BBox
     balloon_pos: Optional[List[float]] = None  # [cx, cy] in PDF page coordinates
     angle: float = 0.0  # text orientation in degrees (0, 90, 180, 270)
     confidence: float = 0.9
     status: DetectionStatus = DetectionStatus.AUTO_DETECTED
-    source: str = "native_pdf"  # native_pdf, ocr, manual, existing_report
+    source: str = "native_pdf"  # native_pdf, ocr, manual, existing_report, title_block, auto_rule
     source_history: List[str] = Field(default_factory=list)
     linked_dim_id: Optional[str] = None
+    manual_modified: bool = False
     notes: str = ""
 
 
+class ReportMetadata(BaseModel):
+    supplier_name: str = ""
+    po_no: str = ""
+    po_date: str = ""
+    drg_no: str = ""
+    rev_no: str = ""
+    inv_no: str = ""
+    inv_date: str = ""
+    description: str = ""
+    inspection_plan: str = ""
+    remarks: str = ""
+    visual_status: str = ""
+    raw_material_tc: str = ""
+    mech_elec_func_test: str = ""
+    other_supporting_docs: str = ""
+    next_process: str = ""
+    conclusion: str = ""
+    vendor_representative: str = ""
+    abb_representative: str = ""
+    qty_offered: str = ""
+    qty_checked: str = ""
+    qty_accepted: str = ""
+    qty_rejected: str = ""
+    qty_rej: str = ""
+
+
 class ReportRow(BaseModel):
-    balloon_no: str
-    type: str  # "Dim" or "Tol"
-    zone: str
-    nominal: str
-    tolerance: str
-    min_limit: str
-    max_limit: str
-    classification: str
+    sr_no: str = ""
+    parameter: str = ""
+    specification: str = ""
+    tolerance: str = ""
+    checking_method: str = ""
+    actual_dim_1: str = ""
+    actual_dim_2: str = ""
+    actual_dim_3: str = ""
+    actual_dim_4: str = ""
+    actual_dim_5: str = ""
+    supplier_remark: str = ""
+    abb_remark: str = ""
+    # Traceability fields (kept synced with central DetectionItem registry; not extra report columns)
+    detection_id: str = ""
+    zone: str = ""
+    category: str = ""
 
 
 class ValidationSummary(BaseModel):
@@ -144,11 +189,19 @@ class ValidationSummary(BaseModel):
     total_numbered_dimensions: int = 0
     total_detected_tolerances: int = 0
     total_numbered_tolerances: int = 0
+    total_characteristics: int = 0
+    t_prefixed_ids: int = 0
     unmatched_dimensions: int = 0
     duplicate_ids: List[str] = Field(default_factory=list)
     missing_report_fields: int = 0
     low_confidence_detections: int = 0
     overlapping_balloons: int = 0
+    material_included: bool = False
+    surface_treatment_included: bool = False
+    natural_surface_used: bool = False
+    surface_roughness_count: int = 0
+    special_notes_count: int = 0
+    general_tolerance_tables_excluded: int = 0
     warnings: List[str] = Field(default_factory=list)
 
 
@@ -177,21 +230,27 @@ class JobRecord(BaseModel):
     report_rows: List[ReportRow] = Field(default_factory=list)
     validation: ValidationSummary = Field(default_factory=ValidationSummary)
     drawing_metadata: Dict[str, str] = Field(default_factory=dict)
-    outputs: Dict[str, str] = Field(default_factory=dict)  # combined, ballooned_drawing, inspection_report, debug_pdf
+    report_metadata: ReportMetadata = Field(default_factory=ReportMetadata)
+    general_tolerance_standard: str = ""
+    outputs: Dict[str, str] = Field(default_factory=dict)  # combined, ballooned_drawing, inspection_report, inspection_report_xlsx, debug_pdf
 
 
 class DetectionCreateRequest(BaseModel):
     page_number: int = 1
     type: DetectionType = DetectionType.DIMENSION
     subtype: str = "linear"
+    parameter: str = ""
+    specification: str = ""
+    checking_method: str = ""
     raw_text: str
     nominal: Optional[str] = None
-    tolerance: str = "Not specified"
-    min_limit: str = "Not specified"
-    max_limit: str = "Not specified"
-    classification: str = "Not specified"
-    zone: str = "Not specified"
+    tolerance: str = ""
+    min_limit: str = ""
+    max_limit: str = ""
+    classification: str = ""
+    zone: str = ""
     bbox: BBox
+    balloon_pos: Optional[List[float]] = None
     angle: float = 0.0
 
 
@@ -199,6 +258,9 @@ class DetectionUpdateRequest(BaseModel):
     balloon_no: Optional[str] = None
     type: Optional[DetectionType] = None
     subtype: Optional[str] = None
+    parameter: Optional[str] = None
+    specification: Optional[str] = None
+    checking_method: Optional[str] = None
     raw_text: Optional[str] = None
     nominal: Optional[str] = None
     tolerance: Optional[str] = None
@@ -208,5 +270,6 @@ class DetectionUpdateRequest(BaseModel):
     zone: Optional[str] = None
     bbox: Optional[BBox] = None
     balloon_pos: Optional[List[float]] = None
+    manual_modified: Optional[bool] = None
     status: Optional[DetectionStatus] = None
     notes: Optional[str] = None

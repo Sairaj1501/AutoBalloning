@@ -1,23 +1,83 @@
-import React, { useState } from "react";
-import { CheckCircle2, Download, FileCheck2 } from "lucide-react";
-import { JobRecord } from "../types";
+import React, { useEffect, useState } from "react";
+import { CheckCircle2, Download, Edit3, FileCheck2, FileSpreadsheet, Save } from "lucide-react";
+import { JobRecord, ReportMetadata, ReportRow } from "../types";
 import { PdfViewer } from "../components/PdfViewer";
-import { approveJob, getExportPdfUrl } from "../api";
+import {
+  applyIso2768Standard,
+  approveJob,
+  getExportPdfUrl,
+  updateReportMetadata,
+  updateReportRows,
+} from "../api";
 
 interface FinalPreviewPageProps {
   job: JobRecord;
   onJobUpdated: (job: JobRecord) => void;
 }
 
+const EMPTY_META: ReportMetadata = {
+  supplier_name: "",
+  po_no: "",
+  po_date: "",
+  drg_no: "",
+  rev_no: "",
+  inv_no: "",
+  inv_date: "",
+  description: "",
+  inspection_plan: "",
+  remarks: "",
+  visual_status: "",
+  raw_material_tc: "",
+  mech_elec_func_test: "",
+  other_supporting_docs: "",
+  next_process: "",
+  conclusion: "",
+  vendor_representative: "",
+  abb_representative: "",
+  qty_offered: "",
+  qty_checked: "",
+  qty_accepted: "",
+  qty_rejected: "",
+  qty_rej: "",
+};
+
+const ISO2768_OPTIONS = [
+  "DIN ISO 2768-fH",
+  "DIN ISO 2768-mK",
+  "DIN ISO 2768-cK",
+  "DIN ISO 2768-vL",
+  "DIN ISO 2768-mH",
+  "DIN ISO 2768-mL",
+];
+
 export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUpdated }) => {
   const [pageNumber, setPageNumber] = useState(1);
   const [pageCount, setPageCount] = useState(1);
   const [scale, setScale] = useState(0.95);
   const [approving, setApproving] = useState(false);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [savingRows, setSavingRows] = useState(false);
+  const [applyingIso, setApplyingIso] = useState(false);
+  const [showMetaEditor, setShowMetaEditor] = useState(false);
+  const [editReportMode, setEditReportMode] = useState(true);
+  const [isoChoice, setIsoChoice] = useState<string>(
+    job.general_tolerance_standard || "DIN ISO 2768-mK"
+  );
+  const [metaDraft, setMetaDraft] = useState<ReportMetadata>({
+    ...EMPTY_META,
+    ...(job.report_metadata || {}),
+  });
+  const [rowDrafts, setRowDrafts] = useState<ReportRow[]>(job.report_rows || []);
+  const [rowsDirty, setRowsDirty] = useState(false);
 
-  const meta = job.drawing_metadata || {};
-  const dimCount = job.report_rows.filter((r) => r.type === "Dim").length;
-  const tolCount = job.report_rows.filter((r) => r.type === "Tol").length;
+  useEffect(() => {
+    setMetaDraft({ ...EMPTY_META, ...(job.report_metadata || {}) });
+    setRowDrafts(job.report_rows || []);
+    setRowsDirty(false);
+    if (job.general_tolerance_standard) {
+      setIsoChoice(job.general_tolerance_standard);
+    }
+  }, [job.job_id, job.updated_at, job.report_rows, job.general_tolerance_standard]);
 
   const handleApprove = async () => {
     setApproving(true);
@@ -29,26 +89,70 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     }
   };
 
+  const handleSaveMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingMeta(true);
+    try {
+      const updated = await updateReportMetadata(job.job_id, metaDraft);
+      onJobUpdated(updated);
+      setShowMetaEditor(false);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleCellChange = (
+    idx: number,
+    field: keyof ReportRow,
+    val: string
+  ) => {
+    setRowDrafts((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row))
+    );
+    setRowsDirty(true);
+  };
+
+  const handleSaveRows = async () => {
+    setSavingRows(true);
+    try {
+      const updated = await updateReportRows(job.job_id, rowDrafts);
+      setRowsDirty(false);
+      onJobUpdated(updated);
+    } finally {
+      setSavingRows(false);
+    }
+  };
+
+  const handleApplyIso = async () => {
+    setApplyingIso(true);
+    try {
+      const updated = await applyIso2768Standard(job.job_id, isoChoice);
+      onJobUpdated(updated);
+    } finally {
+      setApplyingIso(false);
+    }
+  };
+
   return (
     <div>
       {/* Validation Summary Bar */}
       <div className="stats-grid">
         <div className="stat-card accent">
-          <div className="stat-label">Numbered Dimensions</div>
+          <div className="stat-label">Total Characteristics (1..N)</div>
           <div className="stat-value">
-            {job.validation.total_numbered_dimensions} / {job.validation.total_detected_dimensions}
+            {job.validation.total_characteristics || job.report_rows.length}
           </div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Numbered Tolerances</div>
-          <div className="stat-value">
-            {job.validation.total_numbered_tolerances} / {job.validation.total_detected_tolerances}
+          <div className="stat-label">ISO 2768 Standard</div>
+          <div className="stat-value" style={{ fontSize: 16 }}>
+            {job.general_tolerance_standard || "Not specified"}
           </div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Low Confidence / Duplicate IDs</div>
+          <div className="stat-label">T-Prefixed IDs / Dupes</div>
           <div className="stat-value">
-            {job.validation.low_confidence_detections} / {job.validation.duplicate_ids.length}
+            {job.validation.t_prefixed_ids ?? 0} / {job.validation.duplicate_ids.length}
           </div>
         </div>
         <div className="stat-card accent">
@@ -63,20 +167,46 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
         </div>
       )}
 
-      {/* Export Controls */}
+      {/* Export Controls & ISO 2768 Apply */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <FileCheck2 size={20} color="var(--abb-red)" />
             <div>
-              <h2 className="card-title">Export &amp; Approval</h2>
+              <h2 className="card-title">Export, Editable Report &amp; ISO 2768</h2>
               <div className="card-subtitle">
-                Option A: Combined PDF &nbsp;|&nbsp; Option B: Separate Ballooned Drawing &amp; Inspection Report PDFs
+                1 = Material, 2 = Surface Code, 3 = Surface Treatment, 4..N = Dimensions &amp; Specs
               </div>
             </div>
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <select
+              className="input-inline"
+              style={{ width: 150 }}
+              value={isoChoice}
+              onChange={(e) => setIsoChoice(e.target.value)}
+            >
+              {ISO2768_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+            <button
+              className="btn btn-sm"
+              disabled={applyingIso}
+              onClick={handleApplyIso}
+              title="Populate Tolerance column using selected DIN ISO 2768 class"
+            >
+              Apply ISO 2768
+            </button>
+            <button
+              className="btn"
+              onClick={() => setShowMetaEditor((v) => !v)}
+            >
+              {showMetaEditor ? "Hide Header/Footer" : "Edit Header / Footer"}
+            </button>
             <button
               className={`btn ${job.approved ? "btn-dark" : ""}`}
               disabled={approving || job.approved}
@@ -89,36 +219,88 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
               href={getExportPdfUrl(job.job_id, "combined", job.updated_at)}
               download
             >
-              <Download size={15} /> Option A: Combined PDF
+              <Download size={15} /> Combined PDF
             </a>
             <a
               className="btn"
               href={getExportPdfUrl(job.job_id, "ballooned_drawing", job.updated_at)}
               download
             >
-              <Download size={15} /> Option B1: Ballooned Drawing
+              <Download size={15} /> Ballooned Drawing
             </a>
             <a
               className="btn"
               href={getExportPdfUrl(job.job_id, "inspection_report", job.updated_at)}
               download
             >
-              <Download size={15} /> Option B2: Inspection Report
+              <Download size={15} /> Report PDF
             </a>
-            {job.outputs?.debug_pdf && (
+            {job.outputs?.inspection_report_xlsx && (
               <a
-                className="btn"
-                href={getExportPdfUrl(job.job_id, "debug_pdf", job.updated_at)}
+                className="btn btn-dark"
+                href={getExportPdfUrl(job.job_id, "inspection_report_xlsx", job.updated_at)}
                 download
               >
-                <Download size={15} /> Debug Overlay PDF
+                <FileSpreadsheet size={15} /> Excel (.xlsx)
               </a>
             )}
           </div>
         </div>
+
+        {showMetaEditor && (
+          <form
+            onSubmit={handleSaveMeta}
+            style={{
+              marginTop: 14,
+              paddingTop: 14,
+              borderTop: "1px solid var(--border)",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))",
+              gap: 10,
+            }}
+          >
+            {(
+              [
+                ["supplier_name", "Supplier Name"],
+                ["po_no", "P.O. No."],
+                ["po_date", "P.O. Date"],
+                ["drg_no", "Drg. No."],
+                ["rev_no", "REV. NO."],
+                ["inv_no", "Inv. No."],
+                ["inv_date", "Inv. Date"],
+                ["description", "Description"],
+                ["inspection_plan", "Inspection Plan"],
+                ["remarks", "Remarks"],
+                ["next_process", "Next Process"],
+                ["conclusion", "Conclusion"],
+                ["qty_offered", "Qty. Offered (Lot Size)"],
+                ["qty_checked", "Qty Checked"],
+                ["qty_accepted", "Qty. Accepted"],
+                ["qty_rejected", "Qty. Rejected"],
+                ["vendor_representative", "Vendor Representative"],
+                ["abb_representative", "ABB Representative"],
+              ] as [keyof ReportMetadata, string][]
+            ).map(([k, label]) => (
+              <label key={k} style={{ display: "flex", flexDirection: "column", fontSize: 11, fontWeight: 600 }}>
+                {label}
+                <input
+                  className="input-inline"
+                  value={metaDraft[k] || ""}
+                  placeholder="Blank unless applicable"
+                  onChange={(e) => setMetaDraft({ ...metaDraft, [k]: e.target.value })}
+                />
+              </label>
+            ))}
+            <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={savingMeta}>
+                <Save size={13} /> Save Header / Footer &amp; Regenerate
+              </button>
+            </div>
+          </form>
+        )}
       </div>
 
-      {/* Side-by-Side Ballooned Drawing + ABB-Branded 8-Column Inspection Report */}
+      {/* Side-by-Side Ballooned Drawing + Editable 12-Column ABB Inspection Report */}
       <div className="split-layout">
         <div className="card">
           <div className="card-header">
@@ -157,77 +339,174 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
 
         <div className="card">
           <div className="report-qa-header">
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <img src="/abb-logo.svg" alt="ABB" className="abb-logo" style={{ height: 20 }} />
-              <div>
-                <h2 className="card-title">Dimension &amp; Tolerance Inspection Report</h2>
-                <div className="card-subtitle">
-                  ABB Quality Assurance 8-Column Record &nbsp;|&nbsp; {job.filename}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <img src="/abb-logo.svg" alt="ABB" className="abb-logo" style={{ height: 22 }} />
+                <div>
+                  <h2 className="card-title">INSPECTION REPORT</h2>
+                  <div className="card-subtitle">
+                    Fill measurements &amp; remarks directly below and save to PDF / Excel
+                  </div>
                 </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  className={`btn btn-sm ${editReportMode ? "btn-dark" : ""}`}
+                  onClick={() => setEditReportMode((v) => !v)}
+                >
+                  <Edit3 size={13} /> {editReportMode ? "Inline Edit On" : "View Only"}
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={savingRows || !rowsDirty}
+                  onClick={handleSaveRows}
+                >
+                  <Save size={13} /> {savingRows ? "Saving..." : rowsDirty ? "Save Report Changes*" : "Report Saved"}
+                </button>
               </div>
             </div>
           </div>
 
           <div className="report-meta-grid">
             <div>
-              <div className="report-meta-label">Part Name</div>
-              <div className="report-meta-val">{meta.part_name || "Not specified"}</div>
+              <div className="report-meta-label">Supplier Name</div>
+              <div className="report-meta-val">{metaDraft.supplier_name || "—"}</div>
             </div>
             <div>
-              <div className="report-meta-label">Drawing No.</div>
-              <div className="report-meta-val">{meta.drawing_number || "Not specified"}</div>
+              <div className="report-meta-label">P.O. No. / Dt</div>
+              <div className="report-meta-val">{metaDraft.po_no || "—"}</div>
             </div>
             <div>
-              <div className="report-meta-label">Revision</div>
-              <div className="report-meta-val">{meta.revision || "Not specified"}</div>
+              <div className="report-meta-label">Drg. No. / REV. NO.</div>
+              <div className="report-meta-val">
+                {metaDraft.drg_no || "—"} {metaDraft.rev_no ? `(${metaDraft.rev_no})` : ""}
+              </div>
             </div>
             <div>
-              <div className="report-meta-label">Sheet No.</div>
-              <div className="report-meta-val">{meta.sheet_number || `1/${job.page_count || 1}`}</div>
+              <div className="report-meta-label">Inv. No. / Dt</div>
+              <div className="report-meta-val">{metaDraft.inv_no || "—"}</div>
             </div>
-            <div>
-              <div className="report-meta-label">Dimensions</div>
-              <div className="report-meta-val" style={{ color: "var(--abb-red)" }}>{dimCount}</div>
-            </div>
-            <div>
-              <div className="report-meta-label">Tolerances</div>
-              <div className="report-meta-val">{tolCount}</div>
+            <div style={{ gridColumn: "span 2" }}>
+              <div className="report-meta-label">Description</div>
+              <div className="report-meta-val">{metaDraft.description || "—"}</div>
             </div>
           </div>
 
-          <div className="table-wrap" style={{ maxHeight: "66vh", overflowY: "auto" }}>
+          <div className="table-wrap" style={{ maxHeight: "64vh", overflowY: "auto" }}>
             <table>
               <thead>
                 <tr>
-                  <th>Balloon No.</th>
-                  <th>Type</th>
-                  <th>Zone</th>
-                  <th>Nominal</th>
-                  <th>Tolerance</th>
-                  <th>Min Limit</th>
-                  <th>Max Limit</th>
-                  <th>Classification</th>
+                  <th rowSpan={2}>SR. NO.</th>
+                  <th rowSpan={2}>Parameter</th>
+                  <th rowSpan={2}>Specification</th>
+                  <th rowSpan={2}>Tolerance</th>
+                  <th rowSpan={2}>Checking Method</th>
+                  <th colSpan={5} style={{ textAlign: "center" }}>Actual Dimension</th>
+                  <th rowSpan={2}>Supplier Remark</th>
+                  <th rowSpan={2}>ABB Remark</th>
+                </tr>
+                <tr>
+                  <th style={{ textAlign: "center" }}>1</th>
+                  <th style={{ textAlign: "center" }}>2</th>
+                  <th style={{ textAlign: "center" }}>3</th>
+                  <th style={{ textAlign: "center" }}>4</th>
+                  <th style={{ textAlign: "center" }}>5</th>
                 </tr>
               </thead>
               <tbody>
-                {job.report_rows.map((r, idx) => (
-                  <tr key={`${r.balloon_no}-${idx}`}>
-                    <td>
-                      <strong style={{ color: r.type === "Tol" ? "var(--abb-charcoal)" : "var(--abb-red)" }}>
-                        {r.balloon_no}
-                      </strong>
+                {rowDrafts.map((r, idx) => (
+                  <tr key={`${r.sr_no}-${idx}`}>
+                    <td style={{ textAlign: "center" }}>
+                      <strong style={{ color: "var(--abb-red)" }}>{r.sr_no}</strong>
                     </td>
                     <td>
-                      <span className={`badge ${r.type === "Tol" ? "badge-neutral" : "badge-red"}`}>
-                        {r.type}
-                      </span>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 115 }}
+                          value={r.parameter}
+                          onChange={(e) => handleCellChange(idx, "parameter", e.target.value)}
+                        />
+                      ) : (
+                        r.parameter
+                      )}
                     </td>
-                    <td>{r.zone}</td>
-                    <td>{r.nominal}</td>
-                    <td>{r.tolerance}</td>
-                    <td>{r.min_limit}</td>
-                    <td>{r.max_limit}</td>
-                    <td>{r.classification}</td>
+                    <td>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 130, fontWeight: 600 }}
+                          value={r.specification}
+                          onChange={(e) => handleCellChange(idx, "specification", e.target.value)}
+                        />
+                      ) : (
+                        <strong>{r.specification}</strong>
+                      )}
+                    </td>
+                    <td>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 110 }}
+                          value={r.tolerance}
+                          onChange={(e) => handleCellChange(idx, "tolerance", e.target.value)}
+                        />
+                      ) : (
+                        r.tolerance
+                      )}
+                    </td>
+                    <td>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 125 }}
+                          value={r.checking_method}
+                          onChange={(e) => handleCellChange(idx, "checking_method", e.target.value)}
+                        />
+                      ) : (
+                        r.checking_method
+                      )}
+                    </td>
+                    {(["actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"] as (keyof ReportRow)[]).map(
+                      (col) => (
+                        <td key={col}>
+                          {editReportMode ? (
+                            <input
+                              className="input-inline"
+                              style={{ width: 58, textAlign: "center" }}
+                              value={String(r[col] || "")}
+                              onChange={(e) => handleCellChange(idx, col, e.target.value)}
+                            />
+                          ) : (
+                            r[col]
+                          )}
+                        </td>
+                      )
+                    )}
+                    <td>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 95 }}
+                          value={r.supplier_remark}
+                          onChange={(e) => handleCellChange(idx, "supplier_remark", e.target.value)}
+                        />
+                      ) : (
+                        r.supplier_remark
+                      )}
+                    </td>
+                    <td>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ minWidth: 95 }}
+                          value={r.abb_remark}
+                          onChange={(e) => handleCellChange(idx, "abb_remark", e.target.value)}
+                        />
+                      ) : (
+                        r.abb_remark
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

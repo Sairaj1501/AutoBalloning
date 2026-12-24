@@ -381,7 +381,7 @@ def _refine_suspicious_spans(
         is_single_digit = len(t) == 1 and t.isdigit()
         is_diag_single = abs((sp.angle % 90.0) - 45.0) < 10.0 and is_single_digit
         is_upside_down_single = sp.angle == 180.0 and is_single_digit
-        needs_refine = in_inner and refined_count < 20 and (
+        needs_refine = in_inner and refined_count < 160 and (
             bool(RE_REFINABLE_SPAN.match(t))
             or t in RE_CLEAN_ANGLE_NUM
             or sp.uncertain_inversion

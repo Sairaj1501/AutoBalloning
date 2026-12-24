@@ -17,7 +17,9 @@ RE_GDT_TEXT = re.compile(
 RE_SMALL_TOL_NUM = re.compile(r"^[Ø∅ø]?\s*(0[.,]\d+|1[.,]\d+|2[.,]0+)$")
 RE_GDT_INLINE = re.compile(r"^(?:[⌖∥⊥⌒▱○◎↗⌰∠⌭·•]\s*)?[Ø∅ø]?\s*(0[.,]\d+|1[.,]\d+|2[.,]0+)(?:\s+[A-HJ-NP-Z]){1,3}$")
 RE_DATUM_LETTER = re.compile(r"^[A-HJ-NP-Z]$")
-RE_SURFACE_FINISH = re.compile(r"^(?:Ra|Rz)\s*\d+(?:[.,]\d+)?$", re.IGNORECASE)
+RE_SURFACE_FINISH = re.compile(r"^(?:Ra|Rz|Rt)\s*\d+(?:[.,]\d+)?$|^N(?:[1-9]|1[0-2])$", re.IGNORECASE)
+RE_ROUGHNESS_VAL = re.compile(r"^(?:0[.,]025|0[.,]05|0[.,]1|0[.,]2|0[.,]4|0[.,]8|1[.,]6|3[.,]2|6[.,]3|12[.,]5|25|50)$")
+RE_ROUGHNESS_SYM = re.compile(r"^(?:Ra|Rz|Rt|[√▽⌳])$", re.IGNORECASE)
 
 
 def span_key(sp: TextSpan) -> Tuple[int, float, float, str]:
@@ -76,15 +78,18 @@ def detect_tolerances_on_page(
         detections.append(
             DetectionItem(
                 id=str(uuid.uuid4())[:8],
-                type=DetectionType.TOLERANCE,
+                type=DetectionType.GDT,
                 subtype="gdt",
                 category="Tolerance/GD&T characteristic",
+                parameter="GD&T Tolerance",
+                specification=" ".join(texts),
+                checking_method="CMM / Surface Plate & Dial Gauge",
                 page_number=ctx.page_number,
                 raw_text=" ".join(texts),
-                nominal="As specified in the source",
+                nominal=" ".join(texts),
                 tolerance=combined_text,
-                min_limit="Not specified",
-                max_limit="Not specified",
+                min_limit="",
+                max_limit="",
                 classification="GD&T",
                 zone=ctx.get_zone(merged_bbox),
                 unit="",
@@ -152,15 +157,18 @@ def detect_tolerances_on_page(
             detections.append(
                 DetectionItem(
                     id=str(uuid.uuid4())[:8],
-                    type=DetectionType.TOLERANCE,
+                    type=DetectionType.GDT,
                     subtype="gdt",
                     category="Tolerance/GD&T characteristic",
+                    parameter="GD&T Tolerance",
+                    specification=" ".join(s.text.strip() for s in frame_spans),
+                    checking_method="CMM / Surface Plate & Dial Gauge",
                     page_number=ctx.page_number,
                     raw_text=" ".join(s.text.strip() for s in frame_spans),
-                    nominal="As specified in the source",
+                    nominal=" ".join(s.text.strip() for s in frame_spans),
                     tolerance=combined_text,
-                    min_limit="Not specified",
-                    max_limit="Not specified",
+                    min_limit="",
+                    max_limit="",
                     classification="GD&T",
                     zone=ctx.get_zone(merged_bbox),
                     unit="",
@@ -174,28 +182,62 @@ def detect_tolerances_on_page(
             )
             continue
 
-        # 3. Surface finish callout (e.g. Ra 1.6)
-        if RE_SURFACE_FINISH.match(txt):
+        # 3. Surface finish / roughness callout (e.g. Ra 6.3, Rz 25, or 6.3 beside a surface-texture symbol)
+        has_adj_rough_prefix = False
+        adj_prefix_idx = None
+        if not RE_SURFACE_FINISH.match(txt) and RE_ROUGHNESS_VAL.match(txt):
+            if hasattr(ctx, "has_nearby_roughness_symbol") and ctx.has_nearby_roughness_symbol(sp.bbox):
+                has_adj_rough_prefix = True
+            else:
+                for j, other in enumerate(page_spans):
+                    if j == idx or j in used_indices:
+                        continue
+                    ot = other.text.strip()
+                    if RE_ROUGHNESS_SYM.match(ot):
+                        dx = abs(other.bbox.cx - sp.bbox.cx)
+                        dy = abs(other.bbox.cy - sp.bbox.cy)
+                        if (dx < 26.0 and dy < 14.0) or (dy < 26.0 and dx < 14.0):
+                            has_adj_rough_prefix = True
+                            adj_prefix_idx = j
+                            break
+
+        if RE_SURFACE_FINISH.match(txt) or has_adj_rough_prefix:
             used_indices.add(idx)
             consumed.add(span_key(sp))
+            raw_spec = txt
+            merged_box = sp.bbox
+            if adj_prefix_idx is not None:
+                pref = page_spans[adj_prefix_idx]
+                used_indices.add(adj_prefix_idx)
+                consumed.add(span_key(pref))
+                raw_spec = f"{pref.text.strip()} {txt.replace(',', '.')}".strip()
+                merged_box = _merge_boxes([sp.bbox, pref.bbox])
+            elif RE_ROUGHNESS_VAL.match(txt):
+                raw_spec = f"Ra {txt.replace(',', '.')}"
+            else:
+                raw_spec = re.sub(r"\s+", " ", txt.replace(",", "."))
+
             detections.append(
                 DetectionItem(
                     id=str(uuid.uuid4())[:8],
-                    type=DetectionType.TOLERANCE,
-                    subtype="surface_finish",
-                    category="Tolerance/GD&T characteristic",
+                    type=DetectionType.SURFACE_ROUGHNESS,
+                    subtype="roughness",
+                    category="Surface Roughness",
+                    parameter="Surface Roughness",
+                    specification=raw_spec,
+                    checking_method="Surface Roughness Tester",
                     page_number=ctx.page_number,
                     raw_text=txt,
-                    nominal="As specified in the source",
-                    tolerance=txt,
-                    min_limit="Not specified",
-                    max_limit="Not specified",
-                    classification="Surface Finish",
-                    zone=ctx.get_zone(sp.bbox),
+                    nominal=raw_spec,
+                    tolerance="",
+                    min_limit="",
+                    max_limit="",
+                    classification="Surface Roughness",
+                    zone=ctx.get_zone(merged_box),
                     unit="",
-                    bbox=sp.bbox,
+                    bbox=merged_box,
                     angle=sp.angle,
-                    confidence=0.88,
+                    confidence=0.90,
                     status=DetectionStatus.AUTO_DETECTED,
                     source=sp.source,
                     source_history=[sp.source],

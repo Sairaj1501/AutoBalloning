@@ -3,12 +3,20 @@ from __future__ import annotations
 import time
 from pathlib import Path
 import fitz  # PyMuPDF
+import openpyxl
 import pdfplumber
 from fastapi.testclient import TestClient
 
 from app.core.dimension_detector import deduplicate_detections, detect_dimensions_on_page
+from app.core.engineering_notes_detector import detect_engineering_notes_and_specs
+from app.core.gdt_detector import detect_tolerances_on_page
 from app.core.geometry_analyzer import analyze_page_geometry
-from app.core.text_extractor import TextSpan
+from app.core.iso2768 import (
+    extract_iso2768_standard,
+    lookup_iso2768_t2_tolerance,
+    lookup_iso2768_tolerance,
+)
+from app.core.text_extractor import TextSpan, extract_native_text_spans
 from app.main import app
 from app.models import BBox, DetectionItem, DetectionStatus, DetectionType
 
@@ -30,6 +38,7 @@ def create_sample_abb_drawing_pdf(path: Path) -> None:
 
     page.insert_text(fitz.Point(620, 200), "Drawing No. 2RAA018496P0001", fontsize=9, rotate=90)
     page.insert_text(fitz.Point(650, 200), "ABB Switzerland Ltd", fontsize=9, rotate=90)
+    page.insert_text(fitz.Point(665, 200), "STEEL SHEET EN 10149-2 S355MC", fontsize=8, rotate=90)
     page.insert_text(fitz.Point(680, 200), "2022-04-25", fontsize=8, rotate=90)
     page.insert_text(fitz.Point(710, 200), "Weight 0.03 kg", fontsize=8, rotate=90)
 
@@ -51,32 +60,28 @@ def create_sample_abb_drawing_pdf(path: Path) -> None:
         page.insert_text(pt, txt, fontsize=10, rotate=90)
 
     page.insert_text(fitz.Point(160, 700), "⊥ 0.2 A", fontsize=10, rotate=90)
-    page.insert_text(fitz.Point(500, 820), "NOTE: Take fillet radius as r2", fontsize=9, rotate=90)
-    page.insert_text(fitz.Point(100, 900), "ISO 2768 'f,l'", fontsize=9, rotate=90)
+    page.insert_text(fitz.Point(240, 780), "Ra 6.3", fontsize=9, rotate=90)
+    page.insert_text(fitz.Point(290, 820), "No sharp edge", fontsize=9, rotate=90)
+    page.insert_text(fitz.Point(100, 900), "DIN ISO 2768-mk", fontsize=9, rotate=90)
 
     doc.save(str(path))
     doc.close()
 
 
 def create_blank_abb_official_sheet_pdf(path: Path) -> None:
-    """Create a blank ABB A2 official sheet matching blank-draw-official-sheet.pdf (borders, grids, tables, title block)."""
+    """Create a blank ABB A2 official sheet matching blank-draw-official-sheet.pdf."""
     doc = fitz.open()
     page = doc.new_page(width=612, height=792)
     shape = page.new_shape()
 
-    # Outer and inner drawing frames
     shape.draw_rect(fitz.Rect(32.6, 6.6, 579.5, 772.1))
     shape.draw_rect(fitz.Rect(39.1, 13.1, 572.9, 765.6))
-    # Bending coordinates table (top-left)
     shape.draw_rect(fitz.Rect(39.2, 13.2, 95.5, 118.1))
-    # Revisions + Title block (top-right)
     shape.draw_rect(fitz.Rect(472.4, 13.2, 572.9, 355.0))
-    # Legal / ISO 2768 strip (bottom-right)
     shape.draw_rect(fitz.Rect(547.2, 143.2, 572.9, 765.6))
     shape.finish(color=(0, 0, 0), width=0.8)
     shape.commit()
 
-    # Border grid labels (1..12 and A..H) between outer and inner frames
     for idx, y in enumerate(range(30, 740, 62), start=1):
         page.insert_text(fitz.Point(38.0, y), str(idx), fontsize=6.5, rotate=90)
         page.insert_text(fitz.Point(578.5, y), str(idx), fontsize=6.5, rotate=90)
@@ -85,21 +90,18 @@ def create_blank_abb_official_sheet_pdf(path: Path) -> None:
         page.insert_text(fitz.Point(x, 11), ch, fontsize=7)
         page.insert_text(fitz.Point(x, 770), ch, fontsize=7)
 
-    # Bending coordinates table text
     page.insert_text(fitz.Point(45, 90), "Bending coordinates", fontsize=6, rotate=90)
     page.insert_text(fitz.Point(58, 80), "0", fontsize=6, rotate=90)
     page.insert_text(fitz.Point(70, 80), "-107.6", fontsize=6, rotate=90)
     page.insert_text(fitz.Point(82, 80), "38.2", fontsize=6, rotate=90)
     page.insert_text(fitz.Point(90, 90), "Total length: 388.4", fontsize=6, rotate=90)
 
-    # Title block & revisions
     page.insert_text(fitz.Point(480, 150), "REVISIONS", fontsize=7, rotate=90)
     page.insert_text(fitz.Point(500, 120), "1.04 g", fontsize=7, rotate=90)
     page.insert_text(fitz.Point(515, 120), "26430.91 mm²", fontsize=7, rotate=90)
     page.insert_text(fitz.Point(530, 140), "CONNECTION L2", fontsize=8, rotate=90)
     page.insert_text(fitz.Point(560, 160), "2RAA010505P0001", fontsize=8, rotate=90)
 
-    # Legal / ISO 2768 strip
     page.insert_text(fitz.Point(554, 750), "Standard Tolerances for Machining and Forming", fontsize=5, rotate=90)
     page.insert_text(fitz.Point(562, 750), "ISO 2768 T.1 Lengths and Angle", fontsize=5, rotate=90)
 
@@ -123,20 +125,17 @@ def _run_upload_job(client: TestClient, pdf_path: Path) -> dict:
 
 
 def test_blank_abb_sheet_produces_zero_detections(tmp_path: Path) -> None:
-    """Mandatory regression test: both vector & rasterized blank ABB official sheets produce ZERO detections."""
+    """Mandatory regression test: blank ABB official sheets produce ZERO detections."""
     blank_pdf = tmp_path / "blank-draw-official-sheet.pdf"
     create_blank_abb_official_sheet_pdf(blank_pdf)
 
     client = TestClient(app)
     job = _run_upload_job(client, blank_pdf)
     assert job["current_stage"] == "completed", job.get("error_message")
-    assert job["validation"]["total_detected_dimensions"] == 0, job["detections"]
-    assert job["validation"]["total_numbered_dimensions"] == 0
-    assert job["validation"]["total_detected_tolerances"] == 0
-    assert job["validation"]["total_numbered_tolerances"] == 0
+    assert job["validation"]["total_characteristics"] == 0, job["detections"]
+    assert len(job["detections"]) == 0, job["detections"]
     assert len(job["report_rows"]) == 0
 
-    # Also test a pure rasterized (image-only OCR) version of the blank sheet
     raster_pdf = tmp_path / "blank-draw-official-sheet-raster.pdf"
     d_src = fitz.open(str(blank_pdf))
     pix = d_src[0].get_pixmap(dpi=250, alpha=False)
@@ -149,13 +148,11 @@ def test_blank_abb_sheet_produces_zero_detections(tmp_path: Path) -> None:
 
     job_ras = _run_upload_job(client, raster_pdf)
     assert job_ras["current_stage"] == "completed", job_ras.get("error_message")
-    assert job_ras["validation"]["total_numbered_dimensions"] == 0, job_ras["detections"]
-    assert job_ras["validation"]["total_numbered_tolerances"] == 0, job_ras["detections"]
     assert len(job_ras["detections"]) == 0, job_ras["detections"]
 
 
 def test_angular_dimensions_and_units(tmp_path: Path) -> None:
-    """Verify angular dimensions (45°, 90°, 30.5°, ±0.5°, 45° ±0.5°, 2x45°) classify as deg, never mm."""
+    """Verify angular dimensions classify as deg (never mm) and explicit tol stays attached (no T-balloon)."""
     p = tmp_path / "angles.pdf"
     doc = fitz.open()
     pg = doc.new_page(width=842, height=595)
@@ -185,17 +182,19 @@ def test_angular_dimensions_and_units(tmp_path: Path) -> None:
     ]
     items = detect_dimensions_on_page(spans, ctx)
     dims = [d for d in items if d.type == DetectionType.DIMENSION]
-    tols = [d for d in items if d.type == DetectionType.TOLERANCE]
+    tols = [d for d in items if d.type == DetectionType.GDT]
 
     assert all(d.unit == "deg" for d in dims), [(d.nominal, d.unit) for d in dims]
     assert all("mm" not in d.nominal for d in dims)
+    assert all(d.type != DetectionType.TOLERANCE for d in items)
     noms = [d.nominal for d in dims]
     assert "45°" in noms and "90°" in noms and "30.5°" in noms and "2 x 45°" in noms
-    # 45° ±0.5° must derive degree min/max limits and emit linked Tol
+
     ang_tol_dim = next(d for d in dims if d.raw_text == "45° ±0.5°")
     assert ang_tol_dim.min_limit == "44.5°"
     assert ang_tol_dim.max_limit == "45.5°"
-    assert len(tols) == 2  # standalone ±0.5° and linked ±0.5°
+    assert ang_tol_dim.tolerance == "±0.5°"
+    assert len(tols) == 1  # standalone ±0.5° only (no duplicate linked Tol)
 
 
 def test_spatial_deduplication_vs_repeated_dimensions() -> None:
@@ -240,7 +239,72 @@ def test_spatial_deduplication_vs_repeated_dimensions() -> None:
     assert len(merged) == 2
 
 
-def test_full_pipeline_and_page_geometry_preservation(tmp_path: Path) -> None:
+def test_surface_roughness_special_notes_material_and_iso2768(tmp_path: Path) -> None:
+    """Verify bare '6.3' next to vector checkmark -> Surface Roughness, 'No sharp edge', Material, Natural surface, ISO 2768 table exclusion."""
+    p = tmp_path / "rough_notes_iso.pdf"
+    doc = fitz.open()
+    pg = doc.new_page(width=800, height=600)
+    sh = pg.new_shape()
+    # Outer + Inner frame
+    sh.draw_rect(fitz.Rect(20, 20, 780, 580))
+    sh.draw_rect(fitz.Rect(30, 30, 770, 570))
+    # Dimension line near 25
+    sh.draw_line(fitz.Point(200, 200), fitz.Point(320, 200))
+    sh.draw_line(fitz.Point(200, 180), fitz.Point(200, 220))
+    # Vector checkmark roughness symbol right next to "6.3" at (415, 250)
+    sh.draw_line(fitz.Point(406, 252), fitz.Point(410, 258))
+    sh.draw_line(fitz.Point(410, 258), fitz.Point(418, 244))
+    sh.draw_line(fitz.Point(418, 244), fitz.Point(426, 244))
+    sh.finish(color=(0, 0, 0), width=1.0)
+    sh.commit()
+
+    pg.insert_text(fitz.Point(255, 195), "25", fontsize=10)
+    pg.insert_text(fitz.Point(420, 254), "6.3", fontsize=9)
+    pg.insert_text(fitz.Point(180, 340), "Deburr all edges", fontsize=9)
+    pg.insert_text(fitz.Point(520, 480), "STEEL SHEET EN 10149-2 S355MC", fontsize=8)
+    pg.insert_text(fitz.Point(520, 510), "DIN ISO 2768-mk", fontsize=8)
+    # General tolerance range matrix that MUST be excluded
+    pg.insert_text(fitz.Point(50, 460), "Permissible deviations", fontsize=7)
+    pg.insert_text(fitz.Point(50, 475), "0.5-3", fontsize=7)
+    pg.insert_text(fitz.Point(95, 475), "3-6", fontsize=7)
+    pg.insert_text(fitz.Point(135, 475), "6-30", fontsize=7)
+    pg.insert_text(fitz.Point(50, 490), "±0.1", fontsize=7)
+    pg.insert_text(fitz.Point(95, 490), "±0.1", fontsize=7)
+    pg.insert_text(fitz.Point(135, 490), "±0.2", fontsize=7)
+    doc.save(str(p))
+    doc.close()
+
+    spans = extract_native_text_spans(str(p), [1])
+    ctx = analyze_page_geometry(str(p), 1, spans)
+    assert ctx.general_tol_table_count >= 1
+    iso_std = extract_iso2768_standard(spans)
+    assert iso_std["dim_class"] == "m" and iso_std["geom_class"] == "K"
+
+    tols, consumed = detect_tolerances_on_page(spans, ctx)
+    rough = [d for d in tols if d.type == DetectionType.SURFACE_ROUGHNESS]
+    assert len(rough) == 1, f"Expected bare 6.3 next to checkmark detected as roughness, got {tols}"
+    assert "6.3" in rough[0].specification
+    assert "mm" not in rough[0].specification.lower()
+
+    notes, note_cons, _, _ = detect_engineering_notes_and_specs(spans, ctx, existing_detections_count=1, is_blank_sheet=False)
+    consumed.update(note_cons)
+    dims = detect_dimensions_on_page(spans, ctx, consumed, iso2768_dim_class=iso_std["dim_class"])
+
+    assert any(d.nominal == "25 mm" and d.tolerance == "±0.2 mm" for d in dims), [(d.nominal, d.tolerance) for d in dims]
+    assert not any("6.3 mm" in d.nominal for d in dims)
+    assert not any("0.5" in d.nominal for d in dims)
+    assert any(n.type == DetectionType.SPECIAL_NOTE and "Deburr" in n.specification for n in notes)
+    assert any(n.type == DetectionType.MATERIAL and "S355MC" in n.specification for n in notes)
+    assert any(n.type == DetectionType.SURFACE_CODE and "Natural surface code" in n.specification for n in notes)
+    assert any(n.type == DetectionType.SURFACE_TREATMENT and "Natural surface" in n.specification for n in notes)
+    assert lookup_iso2768_tolerance(65.5, "linear", "m") == "±0.3 mm"
+    assert lookup_iso2768_t2_tolerance("Flatness", "K", 50.0) == "0.2 mm (ISO 2768-K)"
+    assert lookup_iso2768_t2_tolerance("Perpendicularity", "K", 150.0) == "0.6 mm (ISO 2768-K)"
+    assert lookup_iso2768_t2_tolerance("Symmetry", "L", 200.0) == "1 mm (ISO 2768-L)"
+    assert lookup_iso2768_t2_tolerance("Run-out", "K", None) == "0.2 mm (ISO 2768-K)"
+
+
+def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -> None:
     sample_pdf = tmp_path / "sample_abb.pdf"
     create_sample_abb_drawing_pdf(sample_pdf)
 
@@ -249,41 +313,69 @@ def test_full_pipeline_and_page_geometry_preservation(tmp_path: Path) -> None:
     job_id = job["job_id"]
     assert job["current_stage"] == "completed", f"Job failed: {job.get('error_message')}"
 
-    dims = [d for d in job["detections"] if d["type"] == "Dim" and d["balloon_no"]]
-    tols = [d for d in job["detections"] if d["type"] == "Tol" and d["balloon_no"]]
+    numbered = [d for d in job["detections"] if d["balloon_no"]]
+    dims = [d for d in numbered if d["type"] == "Dim"]
     nominals = [d["nominal"] for d in dims]
 
+    # Unified sequential integer numbering: ZERO T-prefixed balloons
+    assert all(d["balloon_no"].isdigit() for d in numbered), [d["balloon_no"] for d in numbered]
+    assert job["validation"]["t_prefixed_ids"] == 0
     assert nominals.count("17 mm") == 2, f"Expected two separate 17 mm detections, got {nominals}"
     assert not any("2022" in n or "0.03" in n or "2RAA" in n for n in nominals)
-    assert len(tols) >= 2
-    assert all(t["balloon_no"].startswith("T") for t in tols)
+    assert job["validation"]["surface_roughness_count"] >= 1
+    assert job["validation"]["special_notes_count"] >= 1
+    assert job["validation"]["material_included"] is True
+    assert job["validation"]["surface_treatment_included"] is True
+    assert job["validation"]["natural_surface_used"] is True
 
     tol_dim = next(d for d in dims if "15" in d["raw_text"])
     assert tol_dim["min_limit"] == "14.9 mm"
     assert tol_dim["max_limit"] == "15.1 mm"
 
-    # Manual edit + add + renumber
-    r_edit = client.patch(
-        f"/api/jobs/{job_id}/detections/{dims[0]['id']}",
-        json={"nominal": "17.5 mm", "status": "confirmed"},
+    # Manual drag position + save + metadata update persistence
+    target_det = dims[0]
+    dragged_pos = [315.5, 425.25]
+    r_drag = client.patch(
+        f"/api/jobs/{job_id}/detections/{target_det['id']}",
+        json={"balloon_pos": dragged_pos, "status": "confirmed"},
     )
-    assert r_edit.status_code == 200
+    assert r_drag.status_code == 200
+    dragged_job = r_drag.json()
+    updated_det = next(d for d in dragged_job["detections"] if d["id"] == target_det["id"])
+    assert updated_det["balloon_pos"] == dragged_pos
+    assert updated_det["manual_modified"] is True
 
-    r_add = client.post(
-        f"/api/jobs/{job_id}/detections",
-        json={
-            "page_number": 1,
-            "type": "Dim",
-            "subtype": "angular",
-            "raw_text": "45°",
-            "nominal": "45°",
-            "bbox": {"x0": 300, "y0": 300, "x1": 330, "y1": 318},
-        },
+    # Editable report metadata keeps other unavailable fields blank
+    r_meta = client.patch(
+        f"/api/jobs/{job_id}/report-metadata",
+        json={**(dragged_job.get("report_metadata") or {}), "supplier_name": "ABB Test Supplier", "po_no": "PO-991"},
     )
-    assert r_add.status_code == 200
-    assert client.post(f"/api/jobs/{job_id}/renumber").status_code == 200
+    assert r_meta.status_code == 200
 
-    # Verify page dimensions, MediaBox, CropBox, rotation, and aspect ratio preserved identically
+    # Priority numbering verification: 1=Material, 2=Surface Code, 3=Surface Treatment, 4..N=Dimensions/Specs
+    rows = job["report_rows"]
+    assert rows[0]["sr_no"] == "1" and rows[0]["parameter"] == "Material Specification"
+    assert rows[1]["sr_no"] == "2" and rows[1]["parameter"] == "Surface Code" and rows[1]["specification"] == "Natural surface code"
+    assert rows[2]["sr_no"] == "3" and rows[2]["parameter"] == "Surface Treatment"
+
+    # Inline edit report rows (Actual Dimensions 1..5, Supplier Remark, ABB Remark) & verify Excel/PDF persistence
+    edited_rows = list(rows)
+    edited_rows[3] = {
+        **edited_rows[3],
+        "actual_dim_1": "17.05",
+        "actual_dim_2": "17.02",
+        "supplier_remark": "OK",
+        "abb_remark": "Verified",
+    }
+    r_rows = client.patch(f"/api/jobs/{job_id}/report-rows", json=edited_rows)
+    assert r_rows.status_code == 200
+
+    # Test apply-iso2768 class switch cleanly
+    r_iso = client.post(f"/api/jobs/{job_id}/apply-iso2768", json={"standard": "DIN ISO 2768-cK"})
+    assert r_iso.status_code == 200
+    assert r_iso.json()["general_tolerance_standard"] == "DIN ISO 2768-cK"
+
+    # Verify page geometry preserved AND 12-column ABB Excel + PDF report generated cleanly
     in_doc = fitz.open(str(sample_pdf))
     in_pg = in_doc[0]
 
@@ -303,17 +395,43 @@ def test_full_pipeline_and_page_geometry_preservation(tmp_path: Path) -> None:
             assert opg.rotation == in_pg.rotation
         out_doc.close()
 
-    dbg_resp = client.get(f"/api/jobs/{job_id}/debug-candidates")
-    assert dbg_resp.status_code == 200
-    assert len(dbg_resp.json()) >= len(dims) + len(tols)
-
     in_doc.close()
 
+    # Check exact ABB Excel (.xlsx) report contains edited Actual Dimensions 1..2 + Remarks
+    exp_xl = client.get(f"/api/jobs/{job_id}/export/inspection_report_xlsx")
+    assert exp_xl.status_code == 200
+    xlsx_file = tmp_path / "Inspection_Report.xlsx"
+    xlsx_file.write_bytes(exp_xl.content)
+    wb = openpyxl.load_workbook(str(xlsx_file))
+    ws = wb.active
+    assert ws["E1"].value == "INSPECTION REPORT"
+    assert "ABB Test Supplier" in str(ws["A4"].value)
+    assert "PO-991" in str(ws["F4"].value)
+    assert ws["A7"].value == "SR. NO."
+    assert ws["B7"].value == "Parameter"
+    assert ws["C7"].value == "Specification"
+    assert ws["D7"].value == "Tolerance"
+    assert ws["E7"].value == "Checking Method"
+    assert ws["F8"].value == 1 and ws["J8"].value == 5
+    assert ws["B9"].value == "Material Specification"
+    assert ws["B10"].value == "Surface Code"
+    assert ws["B11"].value == "Surface Treatment"
+    assert ws["F12"].value == "17.05"
+    assert ws["K12"].value == "OK"
+    assert ws["L12"].value == "Verified"
+
+    # Check ReportLab PDF contains 12-column headers & no Characteristic Description
     with pdfplumber.open(str(tmp_path / "inspection_report.pdf")) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-        for col in ("Balloon No.", "Type", "Zone", "Nominal", "Tolerance", "Min Limit", "Max Limit", "Classification"):
-            assert col in text, f"Missing column {col} in report"
+        for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
+            assert col in text, f"Missing '{col}' in ABB report PDF"
         assert "Characteristic Description" not in text
+
+    # Test reset & auto rearrange endpoints
+    assert client.post(f"/api/jobs/{job_id}/balloons/rearrange").status_code == 200
+    r_reset = client.post(f"/api/jobs/{job_id}/balloons/reset")
+    assert r_reset.status_code == 200
+    assert not any(d["manual_modified"] for d in r_reset.json()["detections"])
 
 
 def test_rotated_page_geometry_and_cropbox_preservation(tmp_path: Path) -> None:

@@ -6,8 +6,10 @@ import uuid
 from typing import List, Optional, Set, Tuple
 
 from ..models import BBox, CandidateAuditRecord, DetectionItem, DetectionStatus, DetectionType
+from .engineering_notes_detector import default_checking_method
 from .gdt_detector import span_key
 from .geometry_analyzer import PageGeometryContext
+from .iso2768 import lookup_iso2768_tolerance
 from .text_extractor import TextSpan
 
 # Non-dimension filters
@@ -23,8 +25,10 @@ RE_BORDER_TOKEN = re.compile(r"^(?:[1-9]|1[0-6]|[A-H])$")
 # Engineering dimension patterns
 RE_SLOT = re.compile(r"^Slot\s+(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)(.*)$", re.IGNORECASE)
 RE_DIAMETER = re.compile(r"^(?:(\d+)\s*[xX×]\s*)?(?:[Ø∅øΦφ①]|DIA\.?\s*)(\d+(?:[.,]\d+)?)(.*)$", re.IGNORECASE)
+RE_DIAMETER_OCR_ZERO = re.compile(r"^(\d+)\s*[xX×]\s*0(\d+[.,]\d+)$", re.IGNORECASE)
 RE_RADIUS = re.compile(r"^(?:(\d+)\s*[xX×]\s*)?[Rr]\s*(\d+(?:[.,]\d+)?)(.*)$")
 RE_THREAD = re.compile(r"^M\s*(\d+(?:[.,]\d+)?)(?:\s*[xX×]\s*(\d+(?:[.,]\d+)?))?(.*)$", re.IGNORECASE)
+RE_DEPTH = re.compile(r"^(?:[↧⌵⌴]|DP\.?\s*|CSK\.?\s*)(\d+(?:[.,]\d+)?(?:\s*[xX×]\s*\d+(?:[.,]\d+)?°?)?)(.*)$", re.IGNORECASE)
 
 # Angular patterns (degree unit, never mm)
 RE_COMPOUND_ANGULAR = re.compile(r"^(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*(?:[°º]|DEG)\s*(.*)$", re.IGNORECASE)
@@ -49,7 +53,7 @@ def _parse_tol_limits(nominal_str: str, tol_str: str, unit_suffix: str = " mm") 
     try:
         nom = float(nominal_str.replace(",", "."))
     except ValueError:
-        return "Not specified", "Not specified"
+        return "", ""
 
     t = tol_str.strip()
     m_dm = re.match(r"^±\s*(\d+)\s*[°º]\s*(\d+)\s*['′]$", t)
@@ -72,7 +76,7 @@ def _parse_tol_limits(nominal_str: str, tol_str: str, unit_suffix: str = " mm") 
             val = float(t_clean[1:].strip().replace(",", "."))
             return f"{round(nom - val, 4):g}{unit_suffix}", f"{round(nom + val, 4):g}{unit_suffix}"
         except ValueError:
-            return "Not specified", "Not specified"
+            return "", ""
 
     m_asym = re.match(r"^([+-]\d+(?:[.,]\d+)?)\s*/\s*([+-]\d+(?:[.,]\d+)?)$", t_clean)
     if m_asym:
@@ -81,7 +85,7 @@ def _parse_tol_limits(nominal_str: str, tol_str: str, unit_suffix: str = " mm") 
         lo, hi = min(d1, d2), max(d1, d2)
         return f"{round(nom + lo, 4):g}{unit_suffix}", f"{round(nom + hi, 4):g}{unit_suffix}"
 
-    return "Not specified", "Not specified"
+    return "", ""
 
 
 def _numeric_signature(nominal: str) -> str:
@@ -202,6 +206,7 @@ def detect_dimensions_with_audit(
     spans: List[TextSpan],
     ctx: PageGeometryContext,
     consumed_by_gdt: Optional[Set[Tuple[int, float, float, str]]] = None,
+    iso2768_dim_class: Optional[str] = None,
 ) -> Tuple[List[DetectionItem], List[CandidateAuditRecord]]:
     """Detect engineering dimensions and emit full Green/Red/Yellow/Blue/Purple audit records."""
     detections: List[DetectionItem] = []
@@ -338,29 +343,35 @@ def detect_dimensions_with_audit(
 
         subtype: Optional[str] = None
         category = "Valid linear dimension"
+        parameter = "Linear Dimension"
         classification = "Linear"
         nominal = txt
-        tol = "Not specified"
-        min_lim = "Not specified"
-        max_lim = "Not specified"
+        nominal_num: Optional[float] = None
+        tol = ""
+        applicable_gen_tol = ""
+        min_lim = ""
+        max_lim = ""
         unit = "mm"
         conf = sp.confidence
         has_explicit_tol = False
         uncertain_note = ""
 
-        # A. Standalone angular tolerance (±0.5°)
+        # A. Standalone angular tolerance (±0.5°) -> attach to unified GD&T/Angular tolerance record (no T-prefix!)
         if (m := RE_STANDALONE_ANGULAR_TOL.match(txt)) is not None:
             tol_item = DetectionItem(
                 id=str(uuid.uuid4())[:8],
-                type=DetectionType.TOLERANCE,
-                subtype="angular_tolerance",
-                category="Tolerance/GD&T characteristic",
+                type=DetectionType.GDT,
+                subtype="angular",
+                category="Angular Tolerance",
+                parameter="Angular Tolerance",
+                specification=m.group(1).strip(),
+                checking_method="Bevel Protractor / CMM",
                 page_number=ctx.page_number,
                 raw_text=txt,
-                nominal="As specified in the source",
+                nominal=m.group(1).strip(),
                 tolerance=m.group(1).strip(),
-                min_limit="Not specified",
-                max_limit="Not specified",
+                min_limit="",
+                max_limit="",
                 classification="Angular Tolerance",
                 zone=zone,
                 unit="deg",
@@ -395,22 +406,29 @@ def detect_dimensions_with_audit(
         if (m := RE_COMPOUND_ANGULAR.match(txt)) is not None:
             subtype = "compound"
             category = "Valid compound dimension"
+            parameter = "Chamfer / Compound Dimension"
             classification = "Compound / Angular"
             unit = "deg"
             c_qty = m.group(1).replace(",", ".")
             ang_v = m.group(2).replace(",", ".")
             nominal = f"{c_qty} x {ang_v}°"
+            try:
+                nominal_num = float(c_qty)
+            except ValueError:
+                nominal_num = None
             conf = min(0.96, conf)
 
         # C. Angular with degree-minute tolerance (45° ±0°30')
         elif (m := RE_ANGULAR_WITH_DM_TOL.match(txt)) is not None:
             subtype = "angular"
             category = "Valid angular dimension"
+            parameter = "Angular Dimension"
             classification = "Angular"
             unit = "deg"
             val = m.group(1).replace(",", ".")
             tol = m.group(2).strip()
             nominal = f"{val}°"
+            nominal_num = float(val)
             min_lim, max_lim = _parse_tol_limits(val, tol, unit_suffix="°")
             has_explicit_tol = True
             conf = min(0.97, conf)
@@ -419,12 +437,14 @@ def detect_dimensions_with_audit(
         elif (m := RE_ANGULAR_WITH_TOL.match(txt)) is not None:
             subtype = "angular"
             category = "Valid angular dimension"
+            parameter = "Angular Dimension"
             classification = "Angular"
             unit = "deg"
             val = m.group(1).replace(",", ".")
             tol_raw = m.group(2).strip()
             tol = tol_raw if "°" in tol_raw else f"{tol_raw}°"
             nominal = f"{val}°"
+            nominal_num = float(val)
             min_lim, max_lim = _parse_tol_limits(val, tol, unit_suffix="°")
             has_explicit_tol = True
             conf = min(0.97, conf)
@@ -433,37 +453,57 @@ def detect_dimensions_with_audit(
         elif (m := RE_ANGULAR.match(txt)) is not None:
             subtype = "angular"
             category = "Valid angular dimension"
+            parameter = "Angular Dimension"
             classification = "Angular"
             unit = "deg"
             val = m.group(1).replace(",", ".")
             nominal = f"{val}°"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
             conf = min(0.96, conf)
 
         elif (m := RE_ANGULAR_OCR_O.match(txt)) is not None and (has_deg_glyph or has_arc):
             subtype = "angular"
             category = "Valid angular dimension"
+            parameter = "Angular Dimension"
             classification = "Angular"
             unit = "deg"
             val = m.group(1).replace(",", ".")
             nominal = f"{val}°"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
             conf = 0.88
 
         # F. Slot
         elif (m := RE_SLOT.match(txt)) is not None:
             subtype = "slot"
             category = "Valid compound dimension"
+            parameter = "Slot Dimension"
             classification = "Compound / Slot"
             nominal = f"Slot {m.group(1).replace(',', '.')} x {m.group(2).replace(',', '.')} mm"
+            try:
+                nominal_num = float(m.group(1).replace(",", "."))
+            except ValueError:
+                nominal_num = None
             conf = min(0.97, conf)
 
         # G. Diameter
         elif (m := RE_DIAMETER.match(txt)) is not None:
             subtype = "diameter"
             category = "Valid diameter dimension"
+            parameter = "Diameter Dimension"
             classification = "Diameter"
             val = m.group(2).replace(",", ".")
             prefix = f"{m.group(1)}x " if m.group(1) else ""
             nominal = f"{prefix}Ø{val} mm"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
             rest = (m.group(3) or "").strip()
             if rest and ("±" in rest or "+" in rest or "-" in rest):
                 tol = rest
@@ -471,32 +511,70 @@ def detect_dimensions_with_audit(
                 has_explicit_tol = True
             conf = min(0.98, conf)
 
+        # G2. Diameter where OCR misread 'Ø' as leading zero in 'Nx05.45'
+        elif (m := RE_DIAMETER_OCR_ZERO.match(txt)) is not None:
+            subtype = "diameter"
+            category = "Valid diameter dimension"
+            parameter = "Diameter Dimension"
+            classification = "Diameter"
+            val = m.group(2).replace(",", ".")
+            nominal = f"{m.group(1)}x Ø{val} mm"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
+            conf = min(0.92, conf)
+
         # H. Radius
         elif (m := RE_RADIUS.match(txt)) is not None:
             subtype = "radius"
             category = "Valid radius dimension"
+            parameter = "Radius Dimension"
             classification = "Radius"
             val = m.group(2).replace(",", ".")
             prefix = f"{m.group(1)}x " if m.group(1) else ""
             nominal = f"{prefix}R{val} mm"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
             conf = min(0.96, conf)
 
         # I. Thread
         elif (m := RE_THREAD.match(txt)) is not None:
             subtype = "thread"
             category = "Valid thread/depth/other engineering callout"
+            parameter = "Thread Dimension"
             classification = "Thread"
             nominal = txt
+            try:
+                nominal_num = float(m.group(1).replace(",", "."))
+            except ValueError:
+                nominal_num = None
             conf = min(0.94, conf)
+
+        # I2. Depth / Countersink / Counterbore
+        elif (m := RE_DEPTH.match(txt)) is not None:
+            subtype = "depth"
+            category = "Valid thread/depth/other engineering callout"
+            parameter = "Depth / Hole Callout"
+            classification = "Depth / Feature"
+            nominal = txt
+            conf = min(0.92, conf)
 
         # J. Linear with explicit tolerance
         elif (m := RE_LINEAR_WITH_TOL.match(txt)) is not None:
             subtype = "linear"
             category = "Valid linear dimension"
+            parameter = "Linear Dimension"
             classification = "Toleranced Linear"
             val = m.group(1).replace(",", ".")
             tol = m.group(2).strip()
             nominal = f"{val} mm"
+            try:
+                nominal_num = float(val)
+            except ValueError:
+                nominal_num = None
             min_lim, max_lim = _parse_tol_limits(val, tol, unit_suffix=" mm")
             has_explicit_tol = True
             conf = min(0.96, conf)
@@ -505,8 +583,14 @@ def detect_dimensions_with_audit(
         elif (m := RE_CHAMFER.match(txt)) is not None:
             subtype = "chamfer"
             category = "Valid compound dimension"
+            parameter = "Chamfer / Compound Dimension"
             classification = "Compound / Chamfer"
             nominal = txt
+            try:
+                c_val = m.group(1) or m.group(3)
+                nominal_num = float(c_val.replace(",", ".")) if c_val else None
+            except ValueError:
+                nominal_num = None
             conf = min(0.90, conf)
 
         # L. Reference / parenthesized
@@ -514,6 +598,7 @@ def detect_dimensions_with_audit(
             val_str = m.group(1).replace(",", ".")
             subtype = "reference"
             category = "Valid linear dimension"
+            parameter = "Reference Dimension"
             classification = "Reference Linear"
             nominal = f"({val_str}) mm"
             conf = 0.88
@@ -582,23 +667,31 @@ def detect_dimensions_with_audit(
             if subtype is None and has_dia_glyph:
                 subtype = "diameter"
                 category = "Valid diameter dimension"
+                parameter = "Diameter Dimension"
                 classification = "Diameter"
                 nominal = f"Ø{val_str} mm"
+                nominal_num = val
                 conf = 0.90
             elif subtype is None:
+                nominal_num = val
                 if ctx_strength == "strong" or (ctx_strength == "weak" and len(txt) >= 2) or sp.source == "native_pdf":
                     subtype = "linear"
                     category = "Valid linear dimension"
+                    parameter = "Linear Dimension"
                     classification = "Linear"
                     nominal = f"{val_str} mm"
                     conf = ctx_conf if ctx_strength != "none" else 0.82
                 else:
                     subtype = "linear"
                     category = "Uncertain candidate"
+                    parameter = "Linear Dimension"
                     classification = "Uncertain"
                     nominal = f"{val_str} mm"
                     conf = 0.58
                     uncertain_note = f"Insufficient engineering line context ({ctx_desc})"
+
+            if subtype == "angular" and nominal_num is None:
+                nominal_num = val
 
         if subtype is None:
             audits.append(
@@ -623,12 +716,25 @@ def detect_dimensions_with_audit(
             else DetectionStatus.AUTO_DETECTED
         )
 
+        # Apply explicit drawing DIN ISO 2768 tolerance ONLY when no explicit tolerance is on the callout
+        if not has_explicit_tol and not tol and iso2768_dim_class and subtype != "reference":
+            iso_tol = lookup_iso2768_tolerance(nominal_num, subtype or "linear", iso2768_dim_class)
+            if iso_tol:
+                tol = iso_tol
+                applicable_gen_tol = iso_tol
+                if nominal_num is not None and subtype in ("linear", "diameter", "radius", "chamfer"):
+                    min_lim, max_lim = _parse_tol_limits(f"{nominal_num:g}", iso_tol.replace(" mm", ""), unit_suffix=" mm")
+
         dim_id = str(uuid.uuid4())[:8]
         item = DetectionItem(
             id=dim_id,
             type=DetectionType.DIMENSION,
             subtype=subtype,
             category=category,
+            parameter=parameter,
+            specification=nominal,
+            applicable_general_tolerance=applicable_gen_tol,
+            checking_method=default_checking_method(subtype, DetectionType.DIMENSION),
             page_number=ctx.page_number,
             raw_text=txt,
             nominal=nominal,
@@ -666,35 +772,6 @@ def detect_dimensions_with_audit(
             )
         )
 
-        if has_explicit_tol and status != DetectionStatus.NEEDS_VERIFICATION:
-            tol_cls = "Angular Tolerance" if unit == "deg" else "Explicit Tolerance"
-            tol_id = str(uuid.uuid4())[:8]
-            detections.append(
-                DetectionItem(
-                    id=tol_id,
-                    type=DetectionType.TOLERANCE,
-                    subtype="explicit_tolerance",
-                    category="Tolerance/GD&T characteristic",
-                    page_number=ctx.page_number,
-                    raw_text=tol,
-                    nominal=nominal,
-                    tolerance=tol,
-                    min_limit=min_lim,
-                    max_limit=max_lim,
-                    classification=tol_cls,
-                    zone=zone,
-                    unit=unit,
-                    bbox=sp.bbox,
-                    angle=sp.angle,
-                    confidence=round(conf, 2),
-                    status=status,
-                    source=sp.source,
-                    source_history=[sp.source],
-                    linked_dim_id=dim_id,
-                    notes=f"Linked to Dim {dim_id}",
-                )
-            )
-
     deduped, dup_audits = deduplicate_detections_with_audit(detections)
     dup_ids = {da.id for da in dup_audits}
     # Update original accepted audit outcome to 'duplicate' for merged items
@@ -712,6 +789,7 @@ def detect_dimensions_on_page(
     spans: List[TextSpan],
     ctx: PageGeometryContext,
     consumed_by_gdt: Optional[Set[Tuple[int, float, float, str]]] = None,
+    iso2768_dim_class: Optional[str] = None,
 ) -> List[DetectionItem]:
-    items, _ = detect_dimensions_with_audit(spans, ctx, consumed_by_gdt)
+    items, _ = detect_dimensions_with_audit(spans, ctx, consumed_by_gdt, iso2768_dim_class=iso2768_dim_class)
     return items

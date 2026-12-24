@@ -8,19 +8,17 @@ import fitz  # PyMuPDF
 import numpy as np
 
 from ..models import BBox, ExcludedRegionInfo
+from .iso2768 import detect_general_tolerance_table_boxes
 from .sheet_templates import identify_sheet_template
 from .text_extractor import TextSpan
 
 EXTRA_NOTE_KEYWORDS = (
-    "electroplated coating",
-    "surface treatment",
-    "acc. to iso",
-    "acc.toiso",
-    "acc.toabb",
-    "fe // zn",
-    "fe/zn",
-    "fe l/ zn",
-    "cn // t0",
+    "detail ",
+    "scale ",
+    "origin point",
+    "end point",
+    "bending coordinates",
+    "total length",
 )
 
 
@@ -42,6 +40,8 @@ class PageGeometryContext:
     arc_boxes: List[BBox] = field(default_factory=list)
     small_circles: List[Tuple[float, float, float]] = field(default_factory=list)
     gdt_frame_boxes: List[BBox] = field(default_factory=list)
+    roughness_symbols: List[BBox] = field(default_factory=list)
+    general_tol_table_count: int = 0
 
     def is_inside_active_frame(self, bbox: BBox) -> bool:
         cx, cy = bbox.cx, bbox.cy
@@ -194,6 +194,14 @@ class PageGeometryContext:
                 return True
         return False
 
+    def has_nearby_roughness_symbol(self, bbox: BBox, radius: float = 26.0) -> bool:
+        ax0, ay0 = bbox.x0 - radius, bbox.y0 - radius
+        ax1, ay1 = bbox.x1 + radius, bbox.y1 + radius
+        for rb in self.roughness_symbols:
+            if not (rb.x1 < ax0 or rb.x0 > ax1 or rb.y1 < ay0 or rb.y0 > ay1):
+                return True
+        return False
+
     def get_zone(self, bbox: BBox) -> str:
         """Map coordinate inside inner_frame to ABB grid zone (e.g., A1..H12 or A1..F8)."""
         fx0 = self.inner_frame.x0 if self.inner_frame else 0.0
@@ -292,6 +300,19 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
                     is_poly_loop = len(items) >= 4 and all(it[0] == "l" for it in items)
                     if has_curve or is_poly_loop:
                         ctx.small_circles.append((bb.cx, bb.cy, (rw + rh) / 4.0))
+                # 6. Vector surface roughness checkmark / triangle glyph (~4..24pt, diagonal strokes)
+                elif 4.5 <= rw <= 24.0 and 4.5 <= rh <= 24.0 and 2 <= len(items) <= 6:
+                    diag_legs = 0
+                    for it in items:
+                        if it[0] == "l":
+                            p1, p2 = it[1], it[2]
+                            dx_l, dy_l = abs(float(p2.x) - float(p1.x)), abs(float(p2.y) - float(p1.y))
+                            if dx_l >= 1.2 and dy_l >= 1.8:
+                                slope_deg = math.degrees(math.atan2(dy_l, dx_l))
+                                if 35.0 <= slope_deg <= 82.0:
+                                    diag_legs += 1
+                    if diag_legs >= 2:
+                        ctx.roughness_symbols.append(bb)
 
             for item in items:
                 kind = item[0]
@@ -338,7 +359,7 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
             if "Title Block" in er.label:
                 ctx.title_block_bounds = er.bbox
 
-        # Non-inspection annotation notes inside the active drawing (e.g. Surface treatment, DETAIL C, Origin point)
+        # Non-inspection view labels inside active drawing (DETAIL C, SCALE 2:1, Origin point, etc.)
         for sp in page_spans:
             if not ctx.is_inside_active_frame(sp.bbox):
                 continue
@@ -348,6 +369,13 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
                 nb = BBox(x0=sp.bbox.x0 - 3, y0=sp.bbox.y0 - 3, x1=sp.bbox.x1 + 3, y1=sp.bbox.y1 + 3)
                 ctx.excluded_regions.append(ExcludedRegionInfo(label="Drawing Note / View Label", bbox=nb))
                 ctx.excluded_zones.append(nb)
+
+        # Dynamically exclude General Tolerance / Permissible Deviation Range Matrices anywhere on sheet
+        tol_table_boxes = detect_general_tolerance_table_boxes(page_spans, pw, ph)
+        ctx.general_tol_table_count = len(tol_table_boxes)
+        for tb in tol_table_boxes:
+            ctx.excluded_regions.append(ExcludedRegionInfo(label="General Tolerance Reference Table", bbox=tb))
+            ctx.excluded_zones.append(tb)
 
         for gr in candidate_gdt_rects:
             if not ctx.is_in_excluded_zone(gr):
@@ -362,6 +390,56 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
             )
             if not ctx.is_in_excluded_zone(mid):
                 ctx.roi_segments.append(seg)
+
+        # Segment-pair surface roughness checkmark (V-notch) detector (works regardless of path grouping)
+        short_diags = []
+        for x0, y0, x1, y1 in ctx.roi_segments:
+            dx, dy = x1 - x0, y1 - y0
+            slen = math.hypot(dx, dy)
+            if 3.5 <= slen <= 20.0 and abs(dx) >= 1.2 and abs(dy) >= 1.8:
+                slope = math.degrees(math.atan2(abs(dy), abs(dx)))
+                if 32.0 <= slope <= 84.0:
+                    short_diags.append((x0, y0, x1, y1, dx, dy))
+
+        for i in range(len(short_diags)):
+            ax0, ay0, ax1, ay1, adx, ady = short_diags[i]
+            for j in range(i + 1, len(short_diags)):
+                bx0, by0, bx1, by1, bdx, bdy = short_diags[j]
+                if max(ax0, ax1) + 4.0 < min(bx0, bx1) or min(ax0, ax1) - 4.0 > max(bx0, bx1):
+                    continue
+                if max(ay0, ay1) + 4.0 < min(by0, by1) or min(ay0, ay1) - 4.0 > max(by0, by1):
+                    continue
+                # Check shared vertex within 2.5pt
+                verts_a = [(ax0, ay0), (ax1, ay1)]
+                verts_b = [(bx0, by0), (bx1, by1)]
+                shared = None
+                for va in verts_a:
+                    for vb in verts_b:
+                        if math.hypot(va[0] - vb[0], va[1] - vb[1]) <= 2.5:
+                            shared = va
+                            break
+                    if shared:
+                        break
+                if shared is None:
+                    continue
+                # Opposite signed slopes relative to horizontal/vertical -> genuine V-notch checkmark
+                other_a = verts_a[1] if shared == verts_a[0] else verts_a[0]
+                other_b = verts_b[1] if shared == verts_b[0] else verts_b[0]
+                va_x, va_y = other_a[0] - shared[0], other_a[1] - shared[1]
+                vb_x, vb_y = other_b[0] - shared[0], other_b[1] - shared[1]
+                dot = va_x * vb_x + va_y * vb_y
+                norm = max(1e-6, math.hypot(va_x, va_y) * math.hypot(vb_x, vb_y))
+                cos_ang = max(-1.0, min(1.0, dot / norm))
+                angle_between = math.degrees(math.acos(cos_ang))
+                if 20.0 <= angle_between <= 105.0:
+                    ctx.roughness_symbols.append(
+                        BBox(
+                            x0=min(ax0, ax1, bx0, bx1),
+                            y0=min(ay0, ay1, by0, by1),
+                            x1=max(ax0, ax1, bx0, bx1),
+                            y1=max(ay0, ay1, by0, by1),
+                        )
+                    )
 
         return ctx
     finally:

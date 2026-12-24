@@ -17,8 +17,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onOpenJob,
 }) => {
   const completed = jobs.filter((j) => j.current_stage === "completed").length;
+  const totalChars = jobs.reduce(
+    (acc, j) => acc + (j.validation?.total_characteristics || j.validation?.total_detected_dimensions || 0),
+    0
+  );
   const totalDims = jobs.reduce((acc, j) => acc + (j.validation?.total_detected_dimensions || 0), 0);
-  const totalTols = jobs.reduce((acc, j) => acc + (j.validation?.total_detected_tolerances || 0), 0);
 
   return (
     <div>
@@ -32,12 +35,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <div className="stat-value">{completed}</div>
         </div>
         <div className="stat-card accent">
-          <div className="stat-label">Total Dimensions Detected</div>
+          <div className="stat-label">Dimensions Detected</div>
           <div className="stat-value">{totalDims}</div>
         </div>
         <div className="stat-card">
-          <div className="stat-label">Total Tolerances / GD&amp;T</div>
-          <div className="stat-value">{totalTols}</div>
+          <div className="stat-label">Total Characteristics</div>
+          <div className="stat-value">{totalChars}</div>
         </div>
       </div>
 
@@ -72,7 +75,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   <th>Pages</th>
                   <th>Status</th>
                   <th>Dimensions</th>
-                  <th>Tolerances</th>
+                  <th>Characteristics</th>
                   <th>Created</th>
                   <th>Actions &amp; Outputs</th>
                 </tr>
@@ -98,7 +101,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                         )}
                       </td>
                       <td>{j.validation?.total_numbered_dimensions ?? 0}</td>
-                      <td>{j.validation?.total_numbered_tolerances ?? 0}</td>
+                      <td>{j.validation?.total_characteristics ?? (j.detections?.length || 0)}</td>
                       <td style={{ fontSize: 12, color: "var(--text-muted)" }}>{j.created_at}</td>
                       <td>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>

@@ -9,18 +9,16 @@ from .geometry_analyzer import PageGeometryContext
 from .text_extractor import TextSpan
 
 BALLOON_RADIUS = 7.2
-HEX_RADIUS = 8.2
 DIM_COLOR = (1.0, 0.0, 15.0 / 255.0)  # Official ABB Red (#FF000F)
-TOL_COLOR = (0.12, 0.14, 0.16)  # ABB Dark Charcoal (#1F2328)
 
 
 def _balloon_radius(it: DetectionItem) -> float:
     label = it.balloon_no or ""
-    r = HEX_RADIUS if it.type == DetectionType.TOLERANCE else BALLOON_RADIUS
+    r = BALLOON_RADIUS
     if len(label) == 3:
-        r += 1.5
+        r += 1.4
     elif len(label) >= 4:
-        r += 2.4
+        r += 2.2
     return r
 
 
@@ -71,8 +69,38 @@ def _count_segment_hits(cx: float, cy: float, r: float, segments: List[Tuple[flo
     return hits
 
 
+def _segments_intersect(
+    ax0: float, ay0: float, ax1: float, ay1: float,
+    bx0: float, by0: float, bx1: float, by1: float,
+) -> bool:
+    """Return True if segment A crosses segment B cleanly."""
+    if max(ax0, ax1) < min(bx0, bx1) or max(bx0, bx1) < min(ax0, ax1):
+        return False
+    if max(ay0, ay1) < min(by0, by1) or max(by0, by1) < min(ay0, ay1):
+        return False
+
+    def orient(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    o1 = orient(ax0, ay0, ax1, ay1, bx0, by0)
+    o2 = orient(ax0, ay0, ax1, ay1, bx1, by1)
+    o3 = orient(bx0, by0, bx1, by1, ax0, ay0)
+    o4 = orient(bx0, by0, bx1, by1, ax1, ay1)
+    return (o1 * o2 < -1e-4) and (o3 * o4 < -1e-4)
+
+
+def _leader_segment(cx: float, cy: float, r: float, bbox: BBox) -> Optional[Tuple[float, float, float, float]]:
+    dist, nx, ny = _dist_point_to_bbox(cx, cy, bbox)
+    if dist <= r + 9.0:
+        return None
+    dx, dy = nx - cx, ny - cy
+    mag = max(1e-6, math.hypot(dx, dy))
+    ux, uy = dx / mag, dy / mag
+    return (cx + ux * r, cy + uy * r, nx - ux * 2.5, ny - uy * 2.5)
+
+
 def _candidate_ring_positions(item: DetectionItem, r: float) -> List[Tuple[float, float]]:
-    """Generate candidate balloon centers across 4 distance rings and 16 directions."""
+    """Generate candidate balloon centers across 5 distance rings and 16 directions."""
     b = item.bbox
     half_w = b.width / 2.0
     half_h = b.height / 2.0
@@ -85,7 +113,7 @@ def _candidate_ring_positions(item: DetectionItem, r: float) -> List[Tuple[float
     else:
         base_angles_deg = [0, -90, 180, 90, -45, 45, -135, 135, -22.5, 22.5, -67.5, 67.5, -112.5, 112.5, -157.5, 157.5]
 
-    rings = [r + 5.0, r + 14.0, r + 24.0, r + 36.0]
+    rings = [r + 5.0, r + 14.0, r + 24.0, r + 36.0, r + 52.0]
     candidates: List[Tuple[float, float]] = []
     for ring_gap in rings:
         for deg in base_angles_deg:
@@ -103,8 +131,9 @@ def compute_balloon_positions(
     page_sizes: dict[int, Tuple[float, float]],
     geom_contexts: Optional[Dict[int, PageGeometryContext]] = None,
     all_spans: Optional[List[TextSpan]] = None,
+    force_auto: bool = False,
 ) -> int:
-    """Compute minimum-interference balloon centers using text, geometry, frame, and balloon collision costs."""
+    """Compute minimum-interference circular balloon centers using text, geometry, frame, balloon, and leader-crossing costs."""
     overlap_count = 0
     by_page: dict[int, List[DetectionItem]] = {}
     for d in detections:
@@ -115,7 +144,6 @@ def compute_balloon_positions(
         ctx = geom_contexts.get(pnum) if geom_contexts else None
         segs = ctx.roi_segments if ctx else []
 
-        # Text obstacles: all extracted spans + all detection boxes on this page
         text_boxes: List[BBox] = [it.bbox for it in items]
         if all_spans:
             for sp in all_spans:
@@ -123,6 +151,18 @@ def compute_balloon_positions(
                     text_boxes.append(sp.bbox)
 
         placed_balloon_boxes: List[BBox] = []
+        placed_leaders: List[Tuple[float, float, float, float]] = []
+
+        # Reserve manually positioned balloons first unless force_auto is True
+        if not force_auto:
+            for it in items:
+                if it.balloon_no and it.balloon_pos and len(it.balloon_pos) == 2:
+                    r = _balloon_radius(it)
+                    cx, cy = it.balloon_pos
+                    placed_balloon_boxes.append(_balloon_bbox(cx, cy, r))
+                    lseg = _leader_segment(cx, cy, r, it.bbox)
+                    if lseg is not None:
+                        placed_leaders.append(lseg)
 
         for it in items:
             if not it.balloon_no:
@@ -130,9 +170,7 @@ def compute_balloon_positions(
                 continue
             r = _balloon_radius(it)
 
-            if it.balloon_pos and len(it.balloon_pos) == 2:
-                cx, cy = it.balloon_pos
-                placed_balloon_boxes.append(_balloon_bbox(cx, cy, r))
+            if not force_auto and it.balloon_pos and len(it.balloon_pos) == 2:
                 continue
 
             best_pos: Optional[Tuple[float, float]] = None
@@ -144,7 +182,6 @@ def compute_balloon_positions(
                 cost = 0.0
                 hard_overlap = False
 
-                # 1. Keep strictly inside active drawing frame (or page margins)
                 if cx - r < 4 or cx + r > pw - 4 or cy - r < 4 or cy + r > ph - 4:
                     cost += 100000.0
                     hard_overlap = True
@@ -152,29 +189,30 @@ def compute_balloon_positions(
                     cost += 60000.0
                     hard_overlap = True
 
-                # 2. Avoid covering any text on the drawing
                 if any(_boxes_overlap(cand_box, tb, pad=1.2) for tb in text_boxes):
                     cost += 25000.0
                     hard_overlap = True
 
-                # 3. Avoid overlapping any previously placed balloon
                 if any(_boxes_overlap(cand_box, pb, pad=2.0) for pb in placed_balloon_boxes):
-                    cost += 25000.0
+                    cost += 28000.0
                     hard_overlap = True
 
-                # 4. Avoid part geometry / dimension & extension lines
-                seg_hits = _count_segment_hits(cx, cy, r - 0.5, segs)
-                cost += seg_hits * 600.0
+                cand_leader = _leader_segment(cx, cy, r, it.bbox)
+                if cand_leader is not None:
+                    for pl in placed_leaders:
+                        if _segments_intersect(*cand_leader, *pl):
+                            cost += 18000.0
 
-                # 5. Mild preference for proximity to the target dimension
+                seg_hits = _count_segment_hits(cx, cy, r - 0.5, segs)
+                cost += seg_hits * 650.0
+
                 dist, _, _ = _dist_point_to_bbox(cx, cy, it.bbox)
-                cost += dist * 2.0
+                cost += dist * 2.5
 
                 if cost < best_cost:
                     best_cost = cost
                     best_pos = (cx, cy)
                     best_hard_overlap = hard_overlap
-                    # Early stop if we found a zero-collision, zero-geometry-hit nearby slot
                     if not hard_overlap and seg_hits == 0 and dist <= r + 10.0:
                         break
 
@@ -186,18 +224,58 @@ def compute_balloon_positions(
                 overlap_count += 1
 
             it.balloon_pos = [round(best_pos[0], 2), round(best_pos[1], 2)]
+            if force_auto:
+                it.manual_modified = False
             placed_balloon_boxes.append(_balloon_bbox(best_pos[0], best_pos[1], r))
+            lseg = _leader_segment(best_pos[0], best_pos[1], r, it.bbox)
+            if lseg is not None:
+                placed_leaders.append(lseg)
 
     return overlap_count
 
 
-def _hexagon_points(cx: float, cy: float, r: float) -> List[fitz.Point]:
-    """Return 6 vertices of a regular hexagon centered at (cx, cy)."""
-    pts: List[fitz.Point] = []
-    for k in range(6):
-        ang = math.radians(60.0 * k)
-        pts.append(fitz.Point(cx + r * math.cos(ang), cy + r * math.sin(ang)))
-    return pts
+def check_balloon_collisions(
+    detections: List[DetectionItem],
+    page_sizes: dict[int, Tuple[float, float]],
+    geom_contexts: Optional[Dict[int, PageGeometryContext]] = None,
+) -> Dict[str, List[str]]:
+    """Evaluate balloon-to-balloon, balloon-to-text, and balloon-to-geometry collisions for UI warnings."""
+    warnings_by_id: Dict[str, List[str]] = {}
+    by_page: dict[int, List[DetectionItem]] = {}
+    for d in detections:
+        if d.balloon_no and d.balloon_pos and len(d.balloon_pos) == 2:
+            by_page.setdefault(d.page_number, []).append(d)
+
+    for pnum, items in by_page.items():
+        pw, ph = page_sizes.get(pnum, (1190.0, 842.0))
+        ctx = geom_contexts.get(pnum) if geom_contexts else None
+        segs = ctx.roi_segments if ctx else []
+
+        for i, it in enumerate(items):
+            cx, cy = it.balloon_pos[0], it.balloon_pos[1]
+            r = _balloon_radius(it)
+            b = _balloon_bbox(cx, cy, r)
+            w: List[str] = []
+
+            if cx - r < 2 or cx + r > pw - 2 or cy - r < 2 or cy + r > ph - 2:
+                w.append("Outside drawing sheet boundary")
+            for j, other in enumerate(items):
+                if i == j:
+                    continue
+                orad = _balloon_radius(other)
+                ob = _balloon_bbox(other.balloon_pos[0], other.balloon_pos[1], orad)
+                if _boxes_overlap(b, ob, pad=0.8):
+                    w.append(f"Overlaps balloon #{other.balloon_no}")
+                    break
+            for other in items:
+                if _boxes_overlap(b, other.bbox, pad=0.5):
+                    w.append(f"Covers dimension text ({other.nominal or other.raw_text})")
+                    break
+            if _count_segment_hits(cx, cy, r - 0.8, segs) >= 2:
+                w.append("Overlaps drawing geometry lines")
+            if w:
+                warnings_by_id[it.id] = w
+    return warnings_by_id
 
 
 def render_balloons_onto_pdf(
@@ -205,7 +283,7 @@ def render_balloons_onto_pdf(
     output_pdf_path: str,
     detections: List[DetectionItem],
 ) -> None:
-    """Overlay vector circles (Dim), regular hexagons (Tol), short leader lines, and 90-deg centered labels."""
+    """Overlay unified vector circular balloons (#FF000F), short leader lines, and 90-deg centered integer labels."""
     helv_font = fitz.Font("helv")
     doc = fitz.open(input_pdf_path)
     try:
@@ -219,52 +297,34 @@ def render_balloons_onto_pdf(
             page = doc[pnum - 1]
             shape = page.new_shape()
 
-            # 1. Draw leader lines first (behind balloon shapes) when balloon is offset from dimension text
+            # 1. Draw leader lines first (behind circular balloons) when offset
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
-                is_tol = it.type == DetectionType.TOLERANCE
                 r = _balloon_radius(it)
-                color = TOL_COLOR if is_tol else DIM_COLOR
+                lseg = _leader_segment(cx, cy, r, it.bbox)
+                if lseg is not None:
+                    shape.draw_line(fitz.Point(lseg[0], lseg[1]), fitz.Point(lseg[2], lseg[3]))
+                    shape.finish(color=DIM_COLOR, width=0.75)
 
-                dist, nx, ny = _dist_point_to_bbox(cx, cy, it.bbox)
-                if dist > r + 9.0:
-                    dx, dy = nx - cx, ny - cy
-                    mag = max(1e-6, math.hypot(dx, dy))
-                    ux, uy = dx / mag, dy / mag
-                    p_start = fitz.Point(cx + ux * r, cy + uy * r)
-                    p_end = fitz.Point(nx - ux * 2.5, ny - uy * 2.5)
-                    shape.draw_line(p_start, p_end)
-                    shape.finish(color=color, width=0.75)
-
-            # 2. Draw circular (Dim) and regular hexagonal (Tol) balloons
+            # 2. Draw circular balloons for every numbered characteristic
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
-                is_tol = it.type == DetectionType.TOLERANCE
-                color = TOL_COLOR if is_tol else DIM_COLOR
                 r = _balloon_radius(it)
-
-                if is_tol:
-                    pts = _hexagon_points(cx, cy, r)
-                    shape.draw_polyline(pts + [pts[0]])
-                    shape.finish(color=color, fill=(1.0, 1.0, 1.0), width=1.15, closePath=True)
-                else:
-                    shape.draw_circle(fitz.Point(cx, cy), r)
-                    shape.finish(color=color, fill=(1.0, 1.0, 1.0), width=1.15)
+                shape.draw_circle(fitz.Point(cx, cy), r)
+                shape.finish(color=DIM_COLOR, fill=(1.0, 1.0, 1.0), width=1.15)
 
             shape.commit(overlay=True)
 
-            # 3. Draw 90-degree rotated, centered labels around each balloon center (matching ABB drawing annotations)
+            # 3. Draw 90-degree rotated, centered integer labels around each balloon center
             label_rot_matrix = fitz.Matrix(90)
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
-                is_tol = it.type == DetectionType.TOLERANCE
-                color = TOL_COLOR if is_tol else DIM_COLOR
                 label = it.balloon_no or "?"
                 r = _balloon_radius(it)
                 base_fs = 7.0 if len(label) <= 2 else (5.8 if len(label) == 3 else 5.0)
@@ -278,7 +338,7 @@ def render_balloons_onto_pdf(
                     label,
                     fontsize=font_size,
                     fontname="helv",
-                    color=color,
+                    color=DIM_COLOR,
                     morph=(fitz.Point(cx, cy), label_rot_matrix),
                 )
 

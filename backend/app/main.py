@@ -8,6 +8,9 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from .core.engineering_notes_detector import default_checking_method
+from .core.exporter import export_pdfs
+from .core.iso2768 import lookup_iso2768_t2_tolerance, lookup_iso2768_tolerance, parse_iso2768_designation
 from .core.pipeline import init_stages, rebuild_outputs_after_edit, run_processing_pipeline
 from .models import (
     CandidateAuditRecord,
@@ -17,8 +20,10 @@ from .models import (
     DetectionType,
     DetectionUpdateRequest,
     JobRecord,
+    ReportMetadata,
+    ReportRow,
 )
-from .storage import ensure_storage_dirs, get_upload_path, list_jobs, load_job, save_job
+from .storage import ensure_storage_dirs, get_output_dir, get_upload_path, list_jobs, load_job, save_job
 
 app = FastAPI(
     title="ABB Automated Engineering Drawing Ballooning & Inspection Report API",
@@ -102,14 +107,25 @@ def download_export(job_id: str, export_kind: str) -> FileResponse:
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    if export_kind not in ("combined", "ballooned_drawing", "inspection_report", "debug_pdf"):
+    if export_kind not in (
+        "combined",
+        "ballooned_drawing",
+        "inspection_report",
+        "inspection_report_xlsx",
+        "debug_pdf",
+    ):
         raise HTTPException(status_code=400, detail="Invalid export_kind")
 
     file_path = job.outputs.get(export_kind)
     if not file_path or not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="Exported PDF not ready")
+        raise HTTPException(status_code=404, detail="Exported file not ready")
 
-    return FileResponse(file_path, media_type="application/pdf", filename=Path(file_path).name)
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if export_kind == "inspection_report_xlsx"
+        else "application/pdf"
+    )
+    return FileResponse(file_path, media_type=media_type, filename=Path(file_path).name)
 
 
 @app.get("/api/jobs/{job_id}/debug-candidates", response_model=List[CandidateAuditRecord])
@@ -126,18 +142,36 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    dims = [d for d in job.detections if d.type == DetectionType.DIMENSION]
-    tols = [d for d in job.detections if d.type == DetectionType.TOLERANCE]
-    if payload.type == DetectionType.DIMENSION:
-        next_no = str(len(dims) + 1)
-    else:
-        next_no = f"T{len(tols) + 1}"
+    max_int = max(
+        (int(d.balloon_no) for d in job.detections if d.balloon_no.isdigit()),
+        default=0,
+    )
+    next_no = str(max_int + 1)
+
+    spec_val = payload.specification or payload.nominal or payload.raw_text
+    param_val = payload.parameter or (
+        "Surface Roughness"
+        if payload.type == DetectionType.SURFACE_ROUGHNESS
+        else "Special Requirement"
+        if payload.type == DetectionType.SPECIAL_NOTE
+        else "Material Specification"
+        if payload.type == DetectionType.MATERIAL
+        else "Surface Code"
+        if payload.type == DetectionType.SURFACE_CODE
+        else "Surface Treatment"
+        if payload.type == DetectionType.SURFACE_TREATMENT
+        else f"{payload.subtype.title()} Dimension"
+    )
+    chk_val = payload.checking_method or default_checking_method(payload.subtype, payload.type)
 
     new_item = DetectionItem(
         id=str(uuid.uuid4())[:8],
         balloon_no=next_no,
         type=payload.type,
         subtype=payload.subtype,
+        parameter=param_val,
+        specification=spec_val,
+        checking_method=chk_val,
         page_number=payload.page_number,
         raw_text=payload.raw_text,
         nominal=payload.nominal or payload.raw_text,
@@ -147,10 +181,12 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
         classification=payload.classification,
         zone=payload.zone,
         bbox=payload.bbox,
+        balloon_pos=payload.balloon_pos,
         angle=payload.angle,
         confidence=1.0,
         status=DetectionStatus.MANUAL,
         source="manual",
+        manual_modified=bool(payload.balloon_pos),
     )
     job.detections.append(new_item)
     upload_path = get_upload_path(job_id, job.filename)
@@ -170,10 +206,16 @@ def update_detection(job_id: str, det_id: str, payload: DetectionUpdateRequest) 
     data = payload.model_dump(exclude_unset=True)
     for k, v in data.items():
         setattr(target, k, v)
+    if "raw_text" in data and "specification" not in data:
+        target.specification = target.nominal or target.raw_text
+    if "nominal" in data and "specification" not in data:
+        target.specification = target.nominal
+    if "balloon_pos" in data:
+        target.manual_modified = True
     if "status" not in data:
         target.status = DetectionStatus.EDITED
     if "bbox" in data and "balloon_pos" not in data:
-        target.balloon_pos = None  # recompute collision-free position
+        target.balloon_pos = None
 
     upload_path = get_upload_path(job_id, job.filename)
     return rebuild_outputs_after_edit(job, str(upload_path), renumber=False)
@@ -202,8 +244,134 @@ def renumber_detections(job_id: str) -> JobRecord:
 
     for d in job.detections:
         d.balloon_pos = None
+        d.manual_modified = False
     upload_path = get_upload_path(job_id, job.filename)
-    return rebuild_outputs_after_edit(job, str(upload_path), renumber=True)
+    return rebuild_outputs_after_edit(job, str(upload_path), renumber=True, force_auto=True)
+
+
+@app.post("/api/jobs/{job_id}/balloons/reset", response_model=JobRecord)
+def reset_balloon_positions(job_id: str) -> JobRecord:
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    for d in job.detections:
+        d.balloon_pos = None
+        d.manual_modified = False
+    upload_path = get_upload_path(job_id, job.filename)
+    return rebuild_outputs_after_edit(job, str(upload_path), renumber=False, force_auto=True)
+
+
+@app.post("/api/jobs/{job_id}/balloons/rearrange", response_model=JobRecord)
+def auto_rearrange_balloons(job_id: str) -> JobRecord:
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    for d in job.detections:
+        d.balloon_pos = None
+    upload_path = get_upload_path(job_id, job.filename)
+    return rebuild_outputs_after_edit(job, str(upload_path), renumber=False, force_auto=True)
+
+
+@app.patch("/api/jobs/{job_id}/report-metadata", response_model=JobRecord)
+def update_report_metadata(job_id: str, payload: ReportMetadata) -> JobRecord:
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job.report_metadata = payload
+    upload_path = get_upload_path(job_id, job.filename)
+    out_dir = get_output_dir(job_id)
+    exported = export_pdfs(
+        str(upload_path),
+        out_dir,
+        job.filename,
+        job.pages,
+        job.detections,
+        job.report_rows,
+        drawing_metadata=job.drawing_metadata,
+        report_metadata=job.report_metadata,
+    )
+    job.outputs.update(exported)
+    save_job(job)
+    return job
+
+
+@app.patch("/api/jobs/{job_id}/report-rows", response_model=JobRecord)
+def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
+    """Save user-edited report table cells (Actual Dimensions 1..5, Tolerance, Checking Method, Remarks) and regenerate PDF/Excel."""
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job.report_rows = rows
+    # Sync edited Parameter / Specification / Tolerance / Checking Method back to central DetectionItem registry
+    by_id = {d.id: d for d in job.detections}
+    by_no = {d.balloon_no: d for d in job.detections if d.balloon_no}
+    for r in rows:
+        target = by_id.get(r.detection_id) if r.detection_id else by_no.get(r.sr_no)
+        if target is not None:
+            if r.parameter:
+                target.parameter = r.parameter
+            if r.specification:
+                target.specification = r.specification
+                target.nominal = r.specification
+            target.tolerance = r.tolerance
+            if r.checking_method:
+                target.checking_method = r.checking_method
+
+    upload_path = get_upload_path(job_id, job.filename)
+    out_dir = get_output_dir(job_id)
+    exported = export_pdfs(
+        str(upload_path),
+        out_dir,
+        job.filename,
+        job.pages,
+        job.detections,
+        job.report_rows,
+        drawing_metadata=job.drawing_metadata,
+        report_metadata=job.report_metadata,
+    )
+    job.outputs.update(exported)
+    save_job(job)
+    return job
+
+
+@app.post("/api/jobs/{job_id}/apply-iso2768", response_model=JobRecord)
+def apply_iso2768_class(job_id: str, payload: dict) -> JobRecord:
+    """Apply selected DIN ISO 2768 class (e.g. DIN ISO 2768-f/mK/cK/vL) to dimensions/GD&T without explicit tolerance."""
+    import re
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    std_text = str(payload.get("standard") or "DIN ISO 2768-mK")
+    parsed = parse_iso2768_designation(std_text)
+    if not parsed:
+        raise HTTPException(status_code=400, detail="Invalid ISO 2768 designation")
+    dim_cls, geom_cls, norm_des = parsed
+    job.general_tolerance_standard = norm_des
+
+    for d in job.detections:
+        is_auto_iso = bool(d.applicable_general_tolerance) or not d.tolerance.strip()
+        if not is_auto_iso:
+            continue
+        if d.type == DetectionType.DIMENSION and d.subtype != "reference":
+            m_num = re.search(r"\d+(?:\.\d+)?", (d.specification or d.nominal).replace(",", "."))
+            val_num = float(m_num.group(0)) if m_num else None
+            iso_tol = lookup_iso2768_tolerance(val_num, d.subtype, dim_cls)
+            if iso_tol:
+                d.tolerance = iso_tol
+                d.applicable_general_tolerance = iso_tol
+        elif d.type == DetectionType.GDT and geom_cls and not any(ch.isdigit() for ch in d.raw_text):
+            t2_tol = lookup_iso2768_t2_tolerance(d.specification or d.raw_text, geom_cls)
+            if t2_tol:
+                d.tolerance = t2_tol
+                d.applicable_general_tolerance = t2_tol
+
+    upload_path = get_upload_path(job_id, job.filename)
+    return rebuild_outputs_after_edit(job, str(upload_path), renumber=False)
 
 
 @app.post("/api/jobs/{job_id}/approve", response_model=JobRecord)

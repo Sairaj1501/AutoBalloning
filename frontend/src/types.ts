@@ -4,7 +4,15 @@ export type PageType =
   | "technical_notes"
   | "supporting";
 
-export type DetectionType = "Dim" | "Tol";
+export type DetectionType =
+  | "Dim"
+  | "Tol"
+  | "Roughness"
+  | "Note"
+  | "Material"
+  | "SurfaceCode"
+  | "Surface"
+  | "GD&T";
 
 export type DetectionStatus =
   | "auto_detected"
@@ -36,6 +44,11 @@ export interface DetectionItem {
   balloon_no: string;
   type: DetectionType;
   subtype: string;
+  category?: string;
+  parameter: string;
+  specification: string;
+  applicable_general_tolerance?: string;
+  checking_method: string;
   page_number: number;
   raw_text: string;
   nominal: string;
@@ -51,18 +64,52 @@ export interface DetectionItem {
   confidence: number;
   status: DetectionStatus;
   source: string;
+  manual_modified?: boolean;
   notes: string;
 }
 
+export interface ReportMetadata {
+  supplier_name: string;
+  po_no: string;
+  po_date: string;
+  drg_no: string;
+  rev_no: string;
+  inv_no: string;
+  inv_date: string;
+  description: string;
+  inspection_plan: string;
+  remarks: string;
+  visual_status: string;
+  raw_material_tc: string;
+  mech_elec_func_test: string;
+  other_supporting_docs: string;
+  next_process: string;
+  conclusion: string;
+  vendor_representative: string;
+  abb_representative: string;
+  qty_offered: string;
+  qty_checked: string;
+  qty_accepted: string;
+  qty_rejected: string;
+  qty_rej: string;
+}
+
 export interface ReportRow {
-  balloon_no: string;
-  type: string;
-  zone: string;
-  nominal: string;
+  sr_no: string;
+  parameter: string;
+  specification: string;
   tolerance: string;
-  min_limit: string;
-  max_limit: string;
-  classification: string;
+  checking_method: string;
+  actual_dim_1: string;
+  actual_dim_2: string;
+  actual_dim_3: string;
+  actual_dim_4: string;
+  actual_dim_5: string;
+  supplier_remark: string;
+  abb_remark: string;
+  detection_id?: string;
+  zone?: string;
+  category?: string;
 }
 
 export interface ValidationSummary {
@@ -70,11 +117,19 @@ export interface ValidationSummary {
   total_numbered_dimensions: number;
   total_detected_tolerances: number;
   total_numbered_tolerances: number;
+  total_characteristics: number;
+  t_prefixed_ids: number;
   unmatched_dimensions: number;
   duplicate_ids: string[];
   missing_report_fields: number;
   low_confidence_detections: number;
   overlapping_balloons: number;
+  material_included: boolean;
+  surface_treatment_included: boolean;
+  natural_surface_used: boolean;
+  surface_roughness_count: number;
+  special_notes_count: number;
+  general_tolerance_tables_excluded: number;
   warnings: string[];
 }
 
@@ -102,5 +157,7 @@ export interface JobRecord {
   report_rows: ReportRow[];
   validation: ValidationSummary;
   drawing_metadata?: Record<string, string>;
+  report_metadata?: ReportMetadata;
+  general_tolerance_standard?: string;
   outputs: Record<string, string>;
 }

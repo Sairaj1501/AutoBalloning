@@ -5,8 +5,23 @@ from typing import List, Tuple
 from ..models import DetectionItem, DetectionStatus, DetectionType, PageInfo
 
 
-def _sort_key(item: DetectionItem, page_map: dict[int, PageInfo]) -> Tuple[int, int, int, str]:
-    """Deterministic top-to-bottom, left-to-right ordering, accounting for rotated sheets."""
+def _priority_rank(item: DetectionItem) -> int:
+    """Enforce ABB inspection order: 1=Material, 2=Surface Code, 3=Surface Treatment, 4..N=Dimensions/Other."""
+    if item.type == DetectionType.MATERIAL:
+        return 0
+    if item.type == DetectionType.SURFACE_CODE:
+        return 1
+    if item.type == DetectionType.SURFACE_TREATMENT:
+        return 2
+    return 3
+
+
+def _sort_key(item: DetectionItem, page_map: dict[int, PageInfo]) -> Tuple[int, int, int, int, str]:
+    """Deterministic ordering: Priority (Material=1, Surface Code=2, Surface Treatment=3), then top-to-bottom / left-to-right."""
+    prio = _priority_rank(item)
+    if prio < 3:
+        return (prio, item.page_number, 0, 0, item.id)
+
     pinfo = page_map.get(item.page_number)
     if pinfo and pinfo.height > pinfo.width and abs(item.angle - 270.0) < 15.0:
         primary = int(item.bbox.cx // 18)
@@ -15,7 +30,7 @@ def _sort_key(item: DetectionItem, page_map: dict[int, PageInfo]) -> Tuple[int, 
         primary = int(item.bbox.cy // 18)
         secondary = int(item.bbox.cx // 18)
 
-    return (item.page_number, primary, secondary, item.id)
+    return (prio, item.page_number, primary, secondary, item.id)
 
 
 def assign_sequential_numbers(
@@ -23,21 +38,19 @@ def assign_sequential_numbers(
     pages: List[PageInfo],
     preserve_manual_numbers: bool = False,
 ) -> List[DetectionItem]:
-    """Assign deterministic 1..N to verified dimensions and T1..Tn to verified tolerances."""
+    """Assign one unified sequential integer sequence (1..N) across ALL inspectable characteristics.
+
+    Rules:
+    - No T-prefixed balloon IDs (T1, T2, ...).
+    - Separate genuine identical values retain separate sequential IDs.
+    - Uncertain detections remain unnumbered until verified.
+    """
     page_map = {p.page_number: p for p in pages}
 
-    verified_dims = [
-        d for d in detections
-        if d.type == DetectionType.DIMENSION and d.status != DetectionStatus.NEEDS_VERIFICATION
-    ]
-    verified_tols = [
-        t for t in detections
-        if t.type == DetectionType.TOLERANCE and t.status != DetectionStatus.NEEDS_VERIFICATION
-    ]
+    verified = [d for d in detections if d.status != DetectionStatus.NEEDS_VERIFICATION]
     uncertain = [d for d in detections if d.status == DetectionStatus.NEEDS_VERIFICATION]
 
-    verified_dims.sort(key=lambda d: _sort_key(d, page_map))
-    verified_tols.sort(key=lambda d: _sort_key(d, page_map))
+    verified.sort(key=lambda d: _sort_key(d, page_map))
     uncertain.sort(key=lambda d: _sort_key(d, page_map))
 
     # Uncertain candidates must NOT receive automatic balloons until verified by user
@@ -46,27 +59,22 @@ def assign_sequential_numbers(
         u.balloon_pos = None
 
     if not preserve_manual_numbers:
-        for idx, d in enumerate(verified_dims, start=1):
+        for idx, d in enumerate(verified, start=1):
             d.balloon_no = str(idx)
-        for idx, t in enumerate(verified_tols, start=1):
-            t.balloon_no = f"T{idx}"
     else:
-        used_dim = {d.balloon_no for d in verified_dims if d.balloon_no.isdigit()}
-        next_dim = 1
-        for d in verified_dims:
+        # Preserve only pure integer IDs if unambiguous; strip any legacy T-prefix
+        used_nums = set()
+        for d in verified:
+            if d.balloon_no and d.balloon_no.isdigit() and d.balloon_no not in used_nums:
+                used_nums.add(d.balloon_no)
+            else:
+                d.balloon_no = ""
+        next_num = 1
+        for d in verified:
             if not d.balloon_no:
-                while str(next_dim) in used_dim:
-                    next_dim += 1
-                d.balloon_no = str(next_dim)
-                used_dim.add(d.balloon_no)
+                while str(next_num) in used_nums:
+                    next_num += 1
+                d.balloon_no = str(next_num)
+                used_nums.add(d.balloon_no)
 
-        used_tol = {t.balloon_no for t in verified_tols if t.balloon_no.startswith("T")}
-        next_tol = 1
-        for t in verified_tols:
-            if not t.balloon_no:
-                while f"T{next_tol}" in used_tol:
-                    next_tol += 1
-                t.balloon_no = f"T{next_tol}"
-                used_tol.add(t.balloon_no)
-
-    return verified_dims + verified_tols + uncertain
+    return verified + uncertain

@@ -1,12 +1,27 @@
 import React, { useState } from "react";
-import { Check, Plus, Trash2, RefreshCw, ArrowRight, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  Check,
+  Plus,
+  Trash2,
+  RefreshCw,
+  ArrowRight,
+  ZoomIn,
+  ZoomOut,
+  Undo2,
+  Redo2,
+  RotateCcw,
+  Sparkles,
+  Move,
+} from "lucide-react";
 import { BBox, DetectionItem, DetectionType, JobRecord } from "../types";
 import { PdfViewer } from "../components/PdfViewer";
 import {
   addDetection,
+  autoRearrangeBalloons,
   deleteDetection,
   getSourcePdfUrl,
   renumberJob,
+  resetBalloons,
   updateDetection,
 } from "../api";
 
@@ -16,29 +31,53 @@ interface ReviewPageProps {
   onGoPreview: () => void;
 }
 
+interface MoveEntry {
+  detId: string;
+  prevPos: number[] | null | undefined;
+  nextPos: number[];
+}
+
 export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoPreview }) => {
   const [pageNumber, setPageNumber] = useState<number>(
     job.pages.find((p) => p.page_type === "production_drawing")?.page_number || 1
   );
   const [scale, setScale] = useState<number>(1.1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [filterType, setFilterType] = useState<"ALL" | "Dim" | "Tol">("ALL");
+  const [filterType, setFilterType] = useState<
+    "ALL" | "Dim" | "Roughness" | "Specs" | "GD&T"
+  >("ALL");
   const [addMode, setAddMode] = useState(false);
+  const [manualDragMode, setManualDragMode] = useState(true);
   const [pendingBox, setPendingBox] = useState<{ bbox: BBox; page: number } | null>(null);
   const [newForm, setNewForm] = useState({
     type: "Dim" as DetectionType,
     subtype: "linear",
     raw_text: "",
-    tolerance: "Not specified",
-    zone: "Not specified",
+    tolerance: "",
+    zone: "",
   });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<Partial<DetectionItem>>({});
   const [busy, setBusy] = useState(false);
 
-  const filtered = job.detections.filter((d) =>
-    filterType === "ALL" ? true : d.type === filterType
-  );
+  // Undo/Redo stacks for manual balloon movements
+  const [undoStack, setUndoStack] = useState<MoveEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<MoveEntry[]>([]);
+
+  const filtered = job.detections.filter((d) => {
+    if (filterType === "ALL") return true;
+    if (filterType === "Dim") return d.type === "Dim";
+    if (filterType === "Roughness") return d.type === "Roughness";
+    if (filterType === "Specs")
+      return (
+        d.type === "Note" ||
+        d.type === "Material" ||
+        d.type === "SurfaceCode" ||
+        d.type === "Surface"
+      );
+    if (filterType === "GD&T") return d.type === "GD&T" || d.type === "Tol";
+    return true;
+  });
 
   const handleConfirm = async (det: DetectionItem) => {
     setBusy(true);
@@ -73,10 +112,88 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
     }
   };
 
+  const handleMoveBalloon = async (detId: string, newPos: [number, number]) => {
+    const target = job.detections.find((d) => d.id === detId);
+    if (!target) return;
+    const prevPos = target.balloon_pos ? [...target.balloon_pos] : null;
+    setBusy(true);
+    try {
+      const updated = await updateDetection(job.job_id, detId, {
+        balloon_pos: newPos,
+        manual_modified: true,
+      });
+      setUndoStack((prev) => [...prev, { detId, prevPos, nextPos: newPos }]);
+      setRedoStack([]);
+      setSelectedId(detId);
+      onJobUpdated(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUndo = async () => {
+    if (undoStack.length === 0 || busy) return;
+    const last = undoStack[undoStack.length - 1];
+    setBusy(true);
+    try {
+      const updated = await updateDetection(job.job_id, last.detId, {
+        balloon_pos: last.prevPos ?? undefined,
+      });
+      setUndoStack((s) => s.slice(0, -1));
+      setRedoStack((s) => [...s, last]);
+      onJobUpdated(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRedo = async () => {
+    if (redoStack.length === 0 || busy) return;
+    const next = redoStack[redoStack.length - 1];
+    setBusy(true);
+    try {
+      const updated = await updateDetection(job.job_id, next.detId, {
+        balloon_pos: next.nextPos,
+        manual_modified: true,
+      });
+      setRedoStack((s) => s.slice(0, -1));
+      setUndoStack((s) => [...s, next]);
+      onJobUpdated(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRenumber = async () => {
     setBusy(true);
     try {
       const updated = await renumberJob(job.job_id);
+      setUndoStack([]);
+      setRedoStack([]);
+      onJobUpdated(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetAuto = async () => {
+    setBusy(true);
+    try {
+      const updated = await resetBalloons(job.job_id);
+      setUndoStack([]);
+      setRedoStack([]);
+      onJobUpdated(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAutoRearrange = async () => {
+    setBusy(true);
+    try {
+      const updated = await autoRearrangeBalloons(job.job_id);
+      setUndoStack([]);
+      setRedoStack([]);
       onJobUpdated(updated);
     } finally {
       setBusy(false);
@@ -88,22 +205,27 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
     if (!pendingBox || !newForm.raw_text.trim()) return;
     setBusy(true);
     try {
+      const raw = newForm.raw_text.trim();
       const updated = await addDetection(job.job_id, {
         page_number: pendingBox.page,
         type: newForm.type,
         subtype: newForm.subtype,
-        raw_text: newForm.raw_text.trim(),
+        raw_text: raw,
         nominal:
-          newForm.type === "Dim" && !newForm.raw_text.toLowerCase().includes("mm")
-            ? `${newForm.raw_text.trim()} mm`
-            : newForm.raw_text.trim(),
-        tolerance: newForm.tolerance || "Not specified",
-        zone: newForm.zone || "Not specified",
+          newForm.type === "Dim" && !raw.toLowerCase().includes("mm") && !raw.includes("°")
+            ? `${raw} mm`
+            : raw,
+        specification:
+          newForm.type === "Dim" && !raw.toLowerCase().includes("mm") && !raw.includes("°")
+            ? `${raw} mm`
+            : raw,
+        tolerance: newForm.tolerance || "",
+        zone: newForm.zone || "",
         bbox: pendingBox.bbox,
       });
       setPendingBox(null);
       setAddMode(false);
-      setNewForm({ type: "Dim", subtype: "linear", raw_text: "", tolerance: "Not specified", zone: "Not specified" });
+      setNewForm({ type: "Dim", subtype: "linear", raw_text: "", tolerance: "", zone: "" });
       onJobUpdated(updated);
     } finally {
       setBusy(false);
@@ -114,12 +236,12 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
     <div>
       {job.validation.warnings.length > 0 && (
         <div className="alert-warn">
-          <strong>Verification Notices:</strong> {job.validation.warnings.join(" | ")}
+          <strong>Verification &amp; Collision Notices:</strong> {job.validation.warnings.join(" | ")}
         </div>
       )}
 
       <div className="split-layout">
-        {/* Left: Interactive Drawing Canvas */}
+        {/* Left: Interactive Drawing Canvas with Draggable Balloons */}
         <div className="card">
           <div className="toolbar">
             <strong style={{ fontSize: 14, marginRight: "auto" }}>
@@ -132,17 +254,17 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                   disabled={pageNumber <= 1}
                   onClick={() => setPageNumber((p) => p - 1)}
                 >
-                  Prev Page
+                  Prev
                 </button>
                 <span style={{ fontSize: 12 }}>
-                  Page {pageNumber}/{job.page_count}
+                  {pageNumber}/{job.page_count}
                 </span>
                 <button
                   className="btn btn-sm"
                   disabled={pageNumber >= job.page_count}
                   onClick={() => setPageNumber((p) => p + 1)}
                 >
-                  Next Page
+                  Next
                 </button>
               </>
             )}
@@ -153,6 +275,51 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
             <button className="btn btn-sm" onClick={() => setScale((s) => Math.min(2.5, +(s + 0.15).toFixed(2)))}>
               <ZoomIn size={14} />
             </button>
+
+            <button
+              className={`btn btn-sm ${manualDragMode && !addMode ? "btn-dark" : ""}`}
+              title="Toggle manual balloon dragging"
+              onClick={() => {
+                setManualDragMode((v) => !v);
+                setAddMode(false);
+              }}
+            >
+              <Move size={13} /> Drag Balloons
+            </button>
+
+            <button
+              className="btn btn-sm"
+              title="Undo last balloon move"
+              disabled={busy || undoStack.length === 0}
+              onClick={handleUndo}
+            >
+              <Undo2 size={13} /> Undo
+            </button>
+            <button
+              className="btn btn-sm"
+              title="Redo balloon move"
+              disabled={busy || redoStack.length === 0}
+              onClick={handleRedo}
+            >
+              <Redo2 size={13} /> Redo
+            </button>
+            <button
+              className="btn btn-sm"
+              title="Reset all balloons to automatic placement"
+              disabled={busy}
+              onClick={handleResetAuto}
+            >
+              <RotateCcw size={13} /> Reset Auto
+            </button>
+            <button
+              className="btn btn-sm"
+              title="Auto rearrange balloons to reduce overlap"
+              disabled={busy}
+              onClick={handleAutoRearrange}
+            >
+              <Sparkles size={13} /> Auto Rearrange
+            </button>
+
             <button
               className={`btn btn-sm ${addMode ? "btn-primary" : ""}`}
               onClick={() => {
@@ -160,7 +327,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                 setPendingBox(null);
               }}
             >
-              <Plus size={14} /> {addMode ? "Cancel Add (Click/Drag on Drawing)" : "Add Missed Dimension"}
+              <Plus size={14} /> {addMode ? "Cancel Add" : "Add Missed"}
             </button>
           </div>
 
@@ -181,17 +348,42 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
             >
               <select
                 className="input-inline"
-                style={{ width: 100 }}
+                style={{ width: 130 }}
                 value={newForm.type}
-                onChange={(e) => setNewForm({ ...newForm, type: e.target.value as DetectionType })}
+                onChange={(e) => {
+                  const t = e.target.value as DetectionType;
+                  setNewForm({
+                    ...newForm,
+                    type: t,
+                    subtype:
+                      t === "Roughness"
+                        ? "roughness"
+                        : t === "Note"
+                        ? "note"
+                        : t === "Material"
+                        ? "material"
+                        : t === "SurfaceCode"
+                        ? "surface_code"
+                        : t === "Surface"
+                        ? "surface_treatment"
+                        : t === "GD&T"
+                        ? "gdt"
+                        : "linear",
+                  });
+                }}
               >
-                <option value="Dim">Dim</option>
-                <option value="Tol">Tol</option>
+                <option value="Dim">Dimension</option>
+                <option value="Roughness">Surface Roughness</option>
+                <option value="Note">Special Note</option>
+                <option value="Material">Material</option>
+                <option value="SurfaceCode">Surface Code</option>
+                <option value="Surface">Surface Treatment</option>
+                <option value="GD&T">GD&amp;T</option>
               </select>
               <input
                 className="input-inline"
-                style={{ width: 160 }}
-                placeholder="Value (e.g. 17 or Ø4.5)"
+                style={{ width: 180 }}
+                placeholder="Value (e.g. 17, Ra 6.3, No sharp edge)"
                 value={newForm.raw_text}
                 onChange={(e) => setNewForm({ ...newForm, raw_text: e.target.value })}
                 required
@@ -199,19 +391,12 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
               <input
                 className="input-inline"
                 style={{ width: 130 }}
-                placeholder="Tolerance (optional)"
+                placeholder="Tolerance (blank if none)"
                 value={newForm.tolerance}
                 onChange={(e) => setNewForm({ ...newForm, tolerance: e.target.value })}
               />
-              <input
-                className="input-inline"
-                style={{ width: 90 }}
-                placeholder="Zone (e.g. D6)"
-                value={newForm.zone}
-                onChange={(e) => setNewForm({ ...newForm, zone: e.target.value })}
-              />
               <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>
-                Save Detection
+                Save
               </button>
               <button type="button" className="btn btn-sm" onClick={() => setPendingBox(null)}>
                 Cancel
@@ -227,20 +412,22 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
             onSelectDetection={(id) => setSelectedId(id)}
             addMode={addMode}
             onAddBox={(bbox, p) => setPendingBox({ bbox, page: p })}
+            dragEnabled={manualDragMode}
+            onMoveBalloon={handleMoveBalloon}
             scale={scale}
             showBalloons={true}
           />
         </div>
 
-        {/* Right: Detected Dimensions & Tolerances Editor */}
+        {/* Right: Unified Characteristics Editor */}
         <div className="card">
           <div className="card-header">
             <div>
               <h2 className="card-title">
-                Detections ({job.detections.length})
+                Characteristics ({job.detections.length})
               </h2>
               <div className="card-subtitle">
-                Click any row to highlight it on the drawing
+                Unified integer IDs (1..N) — drag circular balloons directly on drawing
               </div>
             </div>
             <div style={{ display: "flex", gap: 6 }}>
@@ -264,13 +451,31 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
               className={`btn btn-sm ${filterType === "Dim" ? "btn-dark" : ""}`}
               onClick={() => setFilterType("Dim")}
             >
-              Dimensions ({job.detections.filter((d) => d.type === "Dim").length})
+              Dims ({job.detections.filter((d) => d.type === "Dim").length})
             </button>
             <button
-              className={`btn btn-sm ${filterType === "Tol" ? "btn-dark" : ""}`}
-              onClick={() => setFilterType("Tol")}
+              className={`btn btn-sm ${filterType === "Roughness" ? "btn-dark" : ""}`}
+              onClick={() => setFilterType("Roughness")}
             >
-              Tolerances ({job.detections.filter((d) => d.type === "Tol").length})
+              Roughness ({job.detections.filter((d) => d.type === "Roughness").length})
+            </button>
+            <button
+              className={`btn btn-sm ${filterType === "Specs" ? "btn-dark" : ""}`}
+              onClick={() => setFilterType("Specs")}
+            >
+              Notes/Mat/Surf (
+              {
+                job.detections.filter((d) =>
+                  ["Note", "Material", "SurfaceCode", "Surface"].includes(d.type)
+                ).length
+              }
+              )
+            </button>
+            <button
+              className={`btn btn-sm ${filterType === "GD&T" ? "btn-dark" : ""}`}
+              onClick={() => setFilterType("GD&T")}
+            >
+              GD&amp;T ({job.detections.filter((d) => d.type === "GD&T" || d.type === "Tol").length})
             </button>
           </div>
 
@@ -278,11 +483,11 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
             <table>
               <thead>
                 <tr>
-                  <th>Balloon</th>
-                  <th>Type</th>
-                  <th>Nominal</th>
+                  <th>SR. NO.</th>
+                  <th>Parameter</th>
+                  <th>Specification</th>
                   <th>Tolerance</th>
-                  <th>Conf.</th>
+                  <th>Checking Method</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
@@ -304,28 +509,40 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                         {isEditing ? (
                           <input
                             className="input-inline"
-                            style={{ width: 52 }}
+                            style={{ width: 48 }}
                             value={editDraft.balloon_no ?? det.balloon_no}
                             onChange={(e) => setEditDraft({ ...editDraft, balloon_no: e.target.value })}
                           />
                         ) : (
-                          <strong>{det.balloon_no || "?"}</strong>
+                          <strong style={{ color: "var(--abb-red)" }}>{det.balloon_no || "?"}</strong>
                         )}
-                      </td>
-                      <td>
-                        <span className={`badge ${det.type === "Tol" ? "badge-neutral" : "badge-red"}`}>
-                          {det.type}
-                        </span>
                       </td>
                       <td>
                         {isEditing ? (
                           <input
                             className="input-inline"
-                            value={editDraft.nominal ?? det.nominal}
-                            onChange={(e) => setEditDraft({ ...editDraft, nominal: e.target.value })}
+                            value={editDraft.parameter ?? det.parameter}
+                            onChange={(e) => setEditDraft({ ...editDraft, parameter: e.target.value })}
                           />
                         ) : (
-                          det.nominal
+                          <span className="badge badge-neutral">{det.parameter || det.type}</span>
+                        )}
+                      </td>
+                      <td>
+                        {isEditing ? (
+                          <input
+                            className="input-inline"
+                            value={editDraft.specification ?? (det.specification || det.nominal)}
+                            onChange={(e) =>
+                              setEditDraft({
+                                ...editDraft,
+                                specification: e.target.value,
+                                nominal: e.target.value,
+                              })
+                            }
+                          />
+                        ) : (
+                          det.specification || det.nominal
                         )}
                       </td>
                       <td>
@@ -336,10 +553,22 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             onChange={(e) => setEditDraft({ ...editDraft, tolerance: e.target.value })}
                           />
                         ) : (
-                          <span style={{ fontSize: 12 }}>{det.tolerance}</span>
+                          <span style={{ fontSize: 12 }}>{det.tolerance || "—"}</span>
                         )}
                       </td>
-                      <td>{Math.round(det.confidence * 100)}%</td>
+                      <td>
+                        {isEditing ? (
+                          <input
+                            className="input-inline"
+                            value={editDraft.checking_method ?? det.checking_method}
+                            onChange={(e) =>
+                              setEditDraft({ ...editDraft, checking_method: e.target.value })
+                            }
+                          />
+                        ) : (
+                          <span style={{ fontSize: 12 }}>{det.checking_method}</span>
+                        )}
+                      </td>
                       <td>
                         <span
                           className={`badge ${
@@ -382,8 +611,11 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                                   setEditingId(det.id);
                                   setEditDraft({
                                     balloon_no: det.balloon_no,
+                                    parameter: det.parameter,
+                                    specification: det.specification || det.nominal,
                                     nominal: det.nominal,
                                     tolerance: det.tolerance,
+                                    checking_method: det.checking_method,
                                   });
                                 }}
                               >
@@ -391,7 +623,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                               </button>
                               <button
                                 className="btn btn-sm"
-                                title="Confirm detection"
+                                title="Confirm"
                                 disabled={busy}
                                 onClick={() => handleConfirm(det)}
                               >
@@ -399,7 +631,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                               </button>
                               <button
                                 className="btn btn-sm"
-                                title="Delete false detection"
+                                title="Delete"
                                 disabled={busy}
                                 onClick={() => handleDelete(det.id)}
                               >

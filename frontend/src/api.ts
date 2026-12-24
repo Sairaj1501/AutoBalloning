@@ -1,4 +1,4 @@
-import { DetectionItem, DetectionType, JobRecord } from "./types";
+import { DetectionItem, DetectionType, JobRecord, ReportMetadata } from "./types";
 
 const API_BASE = "/api";
 
@@ -34,6 +34,9 @@ export async function addDetection(
     page_number: number;
     type: DetectionType;
     subtype: string;
+    parameter?: string;
+    specification?: string;
+    checking_method?: string;
     raw_text: string;
     nominal?: string;
     tolerance?: string;
@@ -42,6 +45,7 @@ export async function addDetection(
     classification?: string;
     zone?: string;
     bbox: { x0: number; y0: number; x1: number; y1: number };
+    balloon_pos?: number[];
     angle?: number;
   }
 ): Promise<JobRecord> {
@@ -84,6 +88,61 @@ export async function renumberJob(jobId: string): Promise<JobRecord> {
   return res.json();
 }
 
+export async function resetBalloons(jobId: string): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/balloons/reset`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to reset balloon placements");
+  return res.json();
+}
+
+export async function autoRearrangeBalloons(jobId: string): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/balloons/rearrange`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to auto-rearrange balloons");
+  return res.json();
+}
+
+export async function updateReportMetadata(
+  jobId: string,
+  payload: ReportMetadata
+): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/report-metadata`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("Failed to update report metadata");
+  return res.json();
+}
+
+export async function updateReportRows(
+  jobId: string,
+  rows: import("./types").ReportRow[]
+): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/report-rows`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(rows),
+  });
+  if (!res.ok) throw new Error("Failed to save report rows");
+  return res.json();
+}
+
+export async function applyIso2768Standard(
+  jobId: string,
+  standard: string
+): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/apply-iso2768`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ standard }),
+  });
+  if (!res.ok) throw new Error("Failed to apply ISO 2768 standard");
+  return res.json();
+}
+
 export async function approveJob(jobId: string): Promise<JobRecord> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}/approve`, {
     method: "POST",
@@ -98,7 +157,7 @@ export function getSourcePdfUrl(jobId: string): string {
 
 export function getExportPdfUrl(
   jobId: string,
-  kind: "combined" | "ballooned_drawing" | "inspection_report" | "debug_pdf",
+  kind: "combined" | "ballooned_drawing" | "inspection_report" | "inspection_report_xlsx" | "debug_pdf",
   cacheBust?: string
 ): string {
   const q = cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : "";

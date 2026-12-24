@@ -13,17 +13,23 @@ from ..models import (
     StageProgress,
 )
 from ..storage import get_output_dir, save_job
-from .balloon_placer import compute_balloon_positions
+from .balloon_placer import check_balloon_collisions, compute_balloon_positions
 from .debug_visualizer import render_detection_debug_pdf
 from .dimension_detector import detect_dimensions_with_audit
+from .engineering_notes_detector import detect_engineering_notes_and_specs
 from .exporter import export_pdfs
 from .gdt_detector import detect_tolerances_on_page
 from .geometry_analyzer import PageGeometryContext, analyze_page_geometry
+from .iso2768 import extract_iso2768_standard, lookup_iso2768_t2_tolerance
 from .numbering import assign_sequential_numbers
 from .ocr_engine import run_ocr_on_pages
 from .pdf_analyzer import analyze_pdf
 from .report_extractor import extract_existing_report_rows
-from .report_generator import build_report_rows, extract_drawing_metadata
+from .report_generator import (
+    build_report_rows,
+    extract_drawing_metadata,
+    init_report_metadata_from_drawing,
+)
 from .text_extractor import TextSpan, extract_native_text_spans
 from .validator import validate_detections_and_report
 
@@ -146,15 +152,69 @@ def run_detection_and_debug_stage(
         f"Detected {len(tol_detections)} GD&T/tolerance characteristics",
     )
 
-    # 5. Hybrid Dimension Detection + Audit Log
-    _set_stage(job, ProcessingStage.DIMENSION_DETECTION, "running", 76, "Detecting dimensions with engineering context...")
+    # 5. Hybrid Dimension + Special Notes + Material + Surface Code + Surface Treatment Detection + Audit Log
+    _set_stage(job, ProcessingStage.DIMENSION_DETECTION, "running", 76, "Detecting dimensions, material, surface code, surface treatment...")
+    first_page = target_pages[0] if target_pages else 1
+    iso_std = extract_iso2768_standard(spans, pdf_path=pdf_path, page_number=first_page)
+    iso_dim_class = iso_std.get("dim_class")
+    iso_geom_class = iso_std.get("geom_class")
+    job.general_tolerance_standard = iso_std.get("designation") or ""
+
+    # Apply ISO 2768 T2 general geometrical tolerance to standalone GD&T records without explicit numerical tol
+    if iso_geom_class:
+        for td in tol_detections:
+            if td.type.value == "GD&T" and not any(ch.isdigit() for ch in td.tolerance):
+                t2_tol = lookup_iso2768_t2_tolerance(td.specification or td.raw_text, iso_geom_class)
+                if t2_tol:
+                    td.tolerance = t2_tol
+                    td.applicable_general_tolerance = t2_tol
+
     all_detections: List[DetectionItem] = list(tol_detections)
+    consumed_all = set(consumed_by_gdt)
     dim_count = 0
     for pnum in target_pages:
-        dims_and_linked, dim_audits = detect_dimensions_with_audit(spans, geom_contexts[pnum], consumed_by_gdt)
-        dim_count += sum(1 for d in dims_and_linked if d.type.value == "Dim")
-        all_detections.extend(dims_and_linked)
+        note_pre_items, note_consumed, note_audits, _ = detect_engineering_notes_and_specs(
+            spans,
+            geom_contexts[pnum],
+            existing_detections_count=0,
+            is_blank_sheet=True,  # defer fallbacks until page feature count is known
+            pdf_path=pdf_path,
+        )
+        consumed_all.update(note_consumed)
+        all_detections.extend(note_pre_items)
+        audit_records.extend(note_audits)
+
+        dims, dim_audits = detect_dimensions_with_audit(
+            spans,
+            geom_contexts[pnum],
+            consumed_all,
+            iso2768_dim_class=iso_dim_class,
+        )
+        page_dim_count = len(dims)
+        dim_count += page_dim_count
+        all_detections.extend(dims)
         audit_records.extend(dim_audits)
+
+        page_has_features = page_dim_count > 0 or any(d.page_number == pnum for d in tol_detections) or len(note_pre_items) > 0
+        page_has_mat = any(d.page_number == pnum and d.type.value == "Material" for d in note_pre_items)
+        page_has_sc = any(d.page_number == pnum and d.type.value == "SurfaceCode" for d in note_pre_items)
+        page_has_st = any(d.page_number == pnum and d.type.value == "Surface" for d in note_pre_items)
+        if page_has_features and (not page_has_mat or not page_has_sc or not page_has_st):
+            fb_items, _, fb_audits, _ = detect_engineering_notes_and_specs(
+                spans,
+                geom_contexts[pnum],
+                existing_detections_count=page_dim_count,
+                is_blank_sheet=False,
+                pdf_path=pdf_path,
+            )
+            for fi in fb_items:
+                if fi.type.value == "Material" and not page_has_mat:
+                    all_detections.append(fi)
+                elif fi.type.value == "SurfaceCode" and not page_has_sc:
+                    all_detections.append(fi)
+                elif fi.type.value == "Surface" and not page_has_st:
+                    all_detections.append(fi)
+            audit_records.extend(fb_audits)
 
     job.debug_candidates = audit_records
     out_dir = get_output_dir(job.job_id)
@@ -168,7 +228,7 @@ def run_detection_and_debug_stage(
         ProcessingStage.DIMENSION_DETECTION,
         "completed",
         84,
-        f"Detected {dim_count} dimension callouts & generated Detection_Debug.pdf",
+        f"Detected {len(all_detections)} characteristics & generated Detection_Debug.pdf",
     )
 
     return all_detections, geom_contexts, spans, report_pages, extra_warnings
@@ -181,8 +241,8 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
             job, pdf_path
         )
 
-        # 6. Sequential Numbering & Collision-Free Balloon Placement
-        _set_stage(job, ProcessingStage.NUMBERING, "running", 88, "Assigning 1..N & T1..Tn and optimizing balloon placement...")
+        # 6. Unified Sequential Numbering & Collision-Free Balloon Placement
+        _set_stage(job, ProcessingStage.NUMBERING, "running", 88, "Assigning unified 1..N IDs and optimizing circular placement...")
         numbered = assign_sequential_numbers(all_detections, job.pages)
         page_sizes = {p.page_number: (p.width, p.height) for p in job.pages}
         overlap_count = compute_balloon_positions(numbered, page_sizes, geom_contexts, spans)
@@ -195,8 +255,8 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
             f"Numbered {sum(1 for d in numbered if d.balloon_no)} items ({overlap_count} placement warnings)",
         )
 
-        # 7. Report Generation
-        _set_stage(job, ProcessingStage.REPORT_GENERATION, "running", 95, "Building 8-column inspection report...")
+        # 7. Report Generation (Exact ABB Excel Template + Synced PDF)
+        _set_stage(job, ProcessingStage.REPORT_GENERATION, "running", 95, "Building ABB Inspection Report (PDF & Excel)...")
         if report_pages:
             existing_rows = extract_existing_report_rows(pdf_path, report_pages)
             if existing_rows:
@@ -207,6 +267,7 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
         report_rows = build_report_rows(job.detections)
         job.report_rows = report_rows
         job.drawing_metadata = extract_drawing_metadata(spans, job.filename, job.pages, geom_contexts)
+        job.report_metadata = init_report_metadata_from_drawing(job.drawing_metadata, job.report_metadata)
         out_dir = get_output_dir(job.job_id)
         exported = export_pdfs(
             pdf_path,
@@ -216,14 +277,20 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
             job.detections,
             job.report_rows,
             drawing_metadata=job.drawing_metadata,
+            report_metadata=job.report_metadata,
         )
         job.outputs.update(exported)
-        _set_stage(job, ProcessingStage.REPORT_GENERATION, "completed", 98, "Generated ballooned PDF & report PDFs")
+        _set_stage(job, ProcessingStage.REPORT_GENERATION, "completed", 98, "Generated ballooned PDF & ABB report (PDF/XLSX)")
 
         # 8. Validation
         _set_stage(job, ProcessingStage.VALIDATION, "running", 99, "Cross-validating drawing & report...")
+        tol_table_count = sum(ctx.general_tol_table_count for ctx in geom_contexts.values())
         job.validation = validate_detections_and_report(
-            job.detections, job.report_rows, overlap_count, extra_warnings
+            job.detections,
+            job.report_rows,
+            overlap_count,
+            extra_warnings,
+            general_tolerance_tables_excluded=tol_table_count,
         )
         _set_stage(job, ProcessingStage.VALIDATION, "completed", 100, "Validation complete")
 
@@ -241,29 +308,65 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
         return job
 
 
-def rebuild_outputs_after_edit(job: JobRecord, pdf_path: str, renumber: bool = False) -> JobRecord:
-    """Recompute balloons, report rows, PDFs, and validation after manual user edits."""
+def rebuild_outputs_after_edit(
+    job: JobRecord,
+    pdf_path: str,
+    renumber: bool = False,
+    force_auto: bool = False,
+) -> JobRecord:
+    """Recompute balloons, report rows, PDFs/XLSX, and validation after manual user edits."""
     if renumber:
         job.detections = assign_sequential_numbers(job.detections, job.pages, preserve_manual_numbers=False)
 
     page_sizes = {p.page_number: (p.width, p.height) for p in job.pages}
     geom_contexts: Dict[int, PageGeometryContext] = {}
+    tol_table_count = 0
     for p in job.pages:
         ctx = analyze_page_geometry(pdf_path, p.page_number, [])
-        # Preserve stored template exclusions from initial detection pass
         if p.excluded_regions:
             ctx.excluded_regions = list(p.excluded_regions)
             ctx.excluded_zones = [er.bbox for er in p.excluded_regions]
+            tol_table_count += sum(1 for er in p.excluded_regions if "General Tolerance" in er.label)
         if p.drawing_grid_bounds:
             ctx.inner_frame = p.drawing_grid_bounds
         geom_contexts[p.page_number] = ctx
 
-    overlap_count = compute_balloon_positions(job.detections, page_sizes, geom_contexts)
-    job.report_rows = build_report_rows(job.detections)
+    overlap_count = compute_balloon_positions(
+        job.detections,
+        page_sizes,
+        geom_contexts,
+        force_auto=force_auto,
+    )
+    collisions_by_id = check_balloon_collisions(job.detections, page_sizes, geom_contexts)
+    extra_warnings: List[str] = []
+    if collisions_by_id:
+        overlap_count = max(overlap_count, len(collisions_by_id))
+        for det_id, msgs in list(collisions_by_id.items())[:5]:
+            det_match = next((d for d in job.detections if d.id == det_id), None)
+            bno = det_match.balloon_no if det_match else det_id
+            extra_warnings.append(f"Balloon #{bno}: {'; '.join(msgs)}")
+
+    prev_rows_by_key = {
+        (r.detection_id or r.sr_no): r
+        for r in (job.report_rows or [])
+    }
+    rebuilt_rows = build_report_rows(job.detections)
+    for rr in rebuilt_rows:
+        old = prev_rows_by_key.get(rr.detection_id) or prev_rows_by_key.get(rr.sr_no)
+        if old is not None:
+            rr.actual_dim_1 = old.actual_dim_1
+            rr.actual_dim_2 = old.actual_dim_2
+            rr.actual_dim_3 = old.actual_dim_3
+            rr.actual_dim_4 = old.actual_dim_4
+            rr.actual_dim_5 = old.actual_dim_5
+            rr.supplier_remark = old.supplier_remark
+            rr.abb_remark = old.abb_remark
+    job.report_rows = rebuilt_rows
 
     out_dir = get_output_dir(job.job_id)
     if not job.drawing_metadata:
         job.drawing_metadata = extract_drawing_metadata([], job.filename, job.pages, geom_contexts)
+    job.report_metadata = init_report_metadata_from_drawing(job.drawing_metadata, job.report_metadata)
     exported = export_pdfs(
         pdf_path,
         out_dir,
@@ -272,12 +375,18 @@ def rebuild_outputs_after_edit(job: JobRecord, pdf_path: str, renumber: bool = F
         job.detections,
         job.report_rows,
         drawing_metadata=job.drawing_metadata,
+        report_metadata=job.report_metadata,
     )
-    # Invalidate cached landscape exports after manual edit so next landscape download regenerates cleanly
     for lk in ("combined_landscape", "ballooned_drawing_landscape"):
         job.outputs.pop(lk, None)
     job.outputs.update(exported)
-    job.validation = validate_detections_and_report(job.detections, job.report_rows, overlap_count)
+    job.validation = validate_detections_and_report(
+        job.detections,
+        job.report_rows,
+        overlap_count,
+        extra_warnings=extra_warnings,
+        general_tolerance_tables_excluded=tol_table_count,
+    )
     job.updated_at = datetime.now().isoformat(timespec="seconds")
     save_job(job)
     return job

@@ -432,52 +432,38 @@ tr.selected-row {
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
+  cursor: grab;
+  user-select: none;
   z-index: 4;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
-.balloon-pin.tol {
-  border: none;
-  background: transparent;
-  color: var(--abb-charcoal);
-  width: 22px;
-  height: 20px;
-  box-shadow: none;
-}
-
-.balloon-pin.tol::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--abb-charcoal);
-  clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
-  z-index: -2;
-}
-
-.balloon-pin.tol::after {
-  content: "";
-  position: absolute;
-  inset: 2px;
-  background: #ffffff;
-  clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
-  z-index: -1;
+.balloon-pin:active {
+  cursor: grabbing;
 }
 
 .balloon-pin.selected {
-  transform: translate(-50%, -50%) scale(1.25);
+  transform: translate(-50%, -50%) scale(1.22);
   background: var(--abb-red);
   color: #ffffff;
-  z-index: 6;
+  z-index: 7;
 }
 
-.balloon-pin.tol.selected {
-  background: transparent;
-  color: #ffffff;
+.balloon-pin.collision {
+  border-color: #d97706;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.45);
 }
 
-.balloon-pin.tol.selected::after {
-  background: var(--abb-charcoal);
+.balloon-pin.manual-moved {
+  border-style: solid;
+  box-shadow: 0 0 0 2px rgba(31, 35, 40, 0.25);
+}
+
+.balloon-leader-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
 }
 
 .drag-box {
