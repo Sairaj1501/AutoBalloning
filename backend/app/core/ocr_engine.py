@@ -150,13 +150,23 @@ def _extract_ocr_items(
             if txt:
                 items.append((pts, txt, float(conf)))
     elif backend == "rapidocr":
-        if keep_box_fn is None and not use_cls:
-            res, _ = engine(pass_img)
+        has_priv_api = all(
+            hasattr(engine, attr)
+            for attr in ("load_img", "preprocess", "maybe_add_letterbox", "auto_text_det", "_get_origin_points", "get_crop_img_list", "text_rec", "filter_result")
+        )
+        if (keep_box_fn is None and not use_cls) or not has_priv_api:
+            try:
+                res, _ = engine(pass_img, use_cls=use_cls)
+            except TypeError:
+                res, _ = engine(pass_img)
             if res:
                 for item in res:
                     pts, txt, conf = item[0], (item[1] or "").strip(), float(item[2])
-                    if txt:
-                        items.append((pts, txt, conf))
+                    if not txt:
+                        continue
+                    if keep_box_fn is not None and not keep_box_fn(np.asarray(pts, dtype=np.float64)):
+                        continue
+                    items.append((pts, txt, conf))
         else:
             img = engine.load_img(pass_img)
             raw_h, raw_w = img.shape[:2]
