@@ -17,8 +17,11 @@ _PATCH_OCR_ENGINE = None
 _OCR_BACKEND = "none"
 
 
+_OCR_INIT_ERROR = ""
+
+
 def _init_ocr():
-    global _OCR_ENGINE, _PATCH_OCR_ENGINE, _OCR_BACKEND
+    global _OCR_ENGINE, _PATCH_OCR_ENGINE, _OCR_BACKEND, _OCR_INIT_ERROR
     if _OCR_ENGINE is not None or _OCR_BACKEND != "none":
         return _OCR_ENGINE, _OCR_BACKEND
 
@@ -35,32 +38,38 @@ def _init_ocr():
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-        # Explicitly oriented passes (0/90/180/270/±45) render cls redundant and safe to disable.
-        # Bound intra_op_num_threads=4 to eliminate OpenMP/ORT thread contention across 4 concurrent workers.
-        _OCR_ENGINE = RapidOCR(
-            det_limit_side_len=1600,
-            det_limit_type="min",
-            box_thresh=0.29,
-            text_score=0.35,
-            unclip_ratio=1.6,
-            use_cls=False,
-            intra_op_num_threads=4,
-            inter_op_num_threads=1,
-        )
-        # Dedicated non-upscaling engine for 432 DPI small crops (avoids 1600x1600 DBNet blow-up)
-        _PATCH_OCR_ENGINE = RapidOCR(
-            det_limit_side_len=736,
-            det_limit_type="max",
-            box_thresh=0.29,
-            text_score=0.35,
-            unclip_ratio=1.6,
-            use_cls=False,
-            intra_op_num_threads=4,
-            inter_op_num_threads=1,
-        )
+        try:
+            _OCR_ENGINE = RapidOCR(
+                det_limit_side_len=1600,
+                det_limit_type="min",
+                box_thresh=0.29,
+                text_score=0.35,
+                unclip_ratio=1.6,
+                use_cls=False,
+                intra_op_num_threads=4,
+                inter_op_num_threads=1,
+            )
+            _PATCH_OCR_ENGINE = RapidOCR(
+                det_limit_side_len=736,
+                det_limit_type="max",
+                box_thresh=0.29,
+                text_score=0.35,
+                unclip_ratio=1.6,
+                use_cls=False,
+                intra_op_num_threads=4,
+                inter_op_num_threads=1,
+            )
+        except Exception as kw_exc:
+            print(f"[OCR] Tuned RapidOCR kwargs unsupported ({kw_exc}); falling back to default RapidOCR().")
+            _OCR_ENGINE = RapidOCR()
+            _PATCH_OCR_ENGINE = _OCR_ENGINE
+
         _OCR_BACKEND = "rapidocr"
         return _OCR_ENGINE, _OCR_BACKEND
-    except Exception:
+    except Exception as exc:
+        import traceback
+        _OCR_INIT_ERROR = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
         _OCR_BACKEND = "unavailable"
         return None, "unavailable"
 
@@ -612,9 +621,10 @@ def run_ocr_on_pages(pdf_path: str, page_numbers: List[int], dpi: int = 360) -> 
 
     engine, backend = _init_ocr()
     if engine is None:
+        err_note = f" ({_OCR_INIT_ERROR})" if _OCR_INIT_ERROR else ""
         warnings.append(
             f"Scanned/image content detected on page(s) {page_numbers}, but local OCR engine (PaddleOCR/RapidOCR) "
-            "is not installed in this Python environment. Please review/add any missed dimensions manually."
+            f"could not start in this Python environment{err_note}. Please check terminal logs."
         )
         return spans_out, warnings
 
