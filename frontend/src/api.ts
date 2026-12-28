@@ -14,6 +14,13 @@ export async function fetchJob(jobId: string): Promise<JobRecord> {
   return res.json();
 }
 
+export async function deleteJob(jobId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error("Failed to delete drawing job");
+}
+
 export async function uploadDrawingPdf(file: File): Promise<JobRecord> {
   const form = new FormData();
   form.append("file", file);
@@ -102,6 +109,19 @@ export async function autoRearrangeBalloons(jobId: string): Promise<JobRecord> {
     method: "POST",
   });
   if (!res.ok) throw new Error("Failed to auto-rearrange balloons");
+  return res.json();
+}
+
+export async function updateBalloonSize(
+  jobId: string,
+  balloonScale: number
+): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/balloon-size`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ balloon_scale: balloonScale }),
+  });
+  if (!res.ok) throw new Error("Failed to update balloon size");
   return res.json();
 }
 

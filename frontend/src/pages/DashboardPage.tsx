@@ -1,5 +1,5 @@
-import React from "react";
-import { Upload, Eye, FileCheck, Download, RefreshCw } from "lucide-react";
+import React, { useState } from "react";
+import { Upload, Eye, FileCheck, Download, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { JobRecord } from "../types";
 import { getExportPdfUrl } from "../api";
 
@@ -8,6 +8,7 @@ interface DashboardPageProps {
   onRefresh: () => void;
   onGoUpload: () => void;
   onOpenJob: (job: JobRecord, target: "processing" | "review" | "preview") => void;
+  onDeleteJob: (jobId: string) => Promise<void>;
 }
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
@@ -15,44 +16,78 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onRefresh,
   onGoUpload,
   onOpenJob,
+  onDeleteJob,
 }) => {
-  const completed = jobs.filter((j) => j.current_stage === "completed").length;
-  const totalChars = jobs.reduce(
-    (acc, j) => acc + (j.validation?.total_characteristics || j.validation?.total_detected_dimensions || 0),
-    0
-  );
-  const totalDims = jobs.reduce((acc, j) => acc + (j.validation?.total_detected_dimensions || 0), 0);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const q = searchQuery.trim().toLowerCase();
+  const filteredJobs = jobs.filter((j) => {
+    if (!q) return true;
+    const drg = (j.drawing_metadata?.drawing_number || "").toLowerCase();
+    const part = (j.drawing_metadata?.part_name || "").toLowerCase();
+    return (
+      j.filename.toLowerCase().includes(q) ||
+      j.job_id.toLowerCase().includes(q) ||
+      j.current_stage.toLowerCase().includes(q) ||
+      drg.includes(q) ||
+      part.includes(q)
+    );
+  });
+
+  const handleDeleteClick = async (j: JobRecord) => {
+    setDeletingId(j.job_id);
+    try {
+      await onDeleteJob(j.job_id);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   return (
     <div>
-      <div className="stats-grid">
-        <div className="stat-card accent">
-          <div className="stat-label">Processed Drawings</div>
-          <div className="stat-value">{jobs.length}</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Completed Jobs</div>
-          <div className="stat-value">{completed}</div>
-        </div>
-        <div className="stat-card accent">
-          <div className="stat-label">Dimensions Detected</div>
-          <div className="stat-value">{totalDims}</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Total Characteristics</div>
-          <div className="stat-value">{totalChars}</div>
-        </div>
-      </div>
-
       <div className="card">
-        <div className="card-header">
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
             <h2 className="card-title">Previously Processed Drawings &amp; Outputs</h2>
             <div className="card-subtitle">
               All processing runs locally within the ABB environment. Original PDFs are never overwritten.
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+              <Search
+                size={14}
+                style={{ position: "absolute", left: 9, color: "var(--text-muted)", pointerEvents: "none" }}
+              />
+              <input
+                type="text"
+                className="input-inline"
+                style={{ width: 250, paddingLeft: 28, paddingRight: searchQuery ? 26 : 8 }}
+                placeholder="Search file, ID, or status..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  title="Clear search"
+                  onClick={() => setSearchQuery("")}
+                  style={{
+                    position: "absolute",
+                    right: 6,
+                    border: "none",
+                    background: "transparent",
+                    cursor: "pointer",
+                    color: "var(--text-muted)",
+                    display: "flex",
+                    padding: 2,
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
             <button className="btn" onClick={onRefresh}>
               <RefreshCw size={15} /> Refresh
             </button>
@@ -65,6 +100,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         {jobs.length === 0 ? (
           <div style={{ padding: "36px 16px", textAlign: "center", color: "var(--text-muted)" }}>
             No drawings processed yet. Click <strong>Upload New Drawing</strong> to begin.
+          </div>
+        ) : filteredJobs.length === 0 ? (
+          <div style={{ padding: "36px 16px", textAlign: "center", color: "var(--text-muted)" }}>
+            No drawings match "{searchQuery}".
           </div>
         ) : (
           <div className="table-wrap">
@@ -81,7 +120,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {jobs.map((j) => {
+                {filteredJobs.map((j) => {
                   const isDone = j.current_stage === "completed";
                   const isFail = j.current_stage === "failed";
                   return (
@@ -136,6 +175,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                               </a>
                             </>
                           )}
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ color: "var(--abb-red-dark)", borderColor: "#fecaca" }}
+                            title="Delete this file and its outputs"
+                            disabled={deletingId === j.job_id}
+                            onClick={() => handleDeleteClick(j)}
+                          >
+                            <Trash2 size={13} /> {deletingId === j.job_id ? "Deleting..." : "Delete"}
+                          </button>
                         </div>
                       </td>
                     </tr>

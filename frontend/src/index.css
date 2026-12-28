@@ -2,7 +2,7 @@
   --abb-red: #ff000f;
   --abb-red-dark: #d4000c;
   --abb-red-tint: #fff5f5;
-  --balloon-orange: #ea580c;
+  --balloon-indigo: #312e81;
   --abb-black: #111317;
   --abb-charcoal: #1f2328;
   --abb-slate: #32373f;
@@ -394,8 +394,8 @@ tr.selected-row {
 
 .det-overlay {
   position: absolute;
-  border: 1.5px solid rgba(234, 88, 12, 0.78);
-  background: rgba(234, 88, 12, 0.08);
+  border: 1.5px solid rgba(49, 46, 129, 0.82);
+  background: rgba(49, 46, 129, 0.08);
   cursor: pointer;
   border-radius: 2px;
 }
@@ -419,8 +419,8 @@ tr.selected-row {
 .det-overlay.selected {
   border-width: 2.5px;
   border-color: var(--abb-black);
-  background: rgba(234, 88, 12, 0.22);
-  box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.28);
+  background: rgba(49, 46, 129, 0.20);
+  box-shadow: 0 0 0 3px rgba(49, 46, 129, 0.28);
   z-index: 5;
 }
 
@@ -436,8 +436,8 @@ tr.selected-row {
   height: 20px;
   border-radius: 50%;
   background: #ffffff;
-  border: 2px solid var(--balloon-orange);
-  color: var(--balloon-orange);
+  border: 2px solid var(--balloon-indigo);
+  color: var(--balloon-indigo);
   font-size: 10px;
   font-weight: 700;
   display: flex;
@@ -455,7 +455,7 @@ tr.selected-row {
 
 .balloon-pin.selected {
   transform: translate(-50%, -50%) scale(1.22);
-  background: var(--balloon-orange);
+  background: var(--balloon-indigo);
   color: #ffffff;
   z-index: 7;
 }
@@ -497,8 +497,8 @@ tr.selected-row {
 
 .drag-box {
   position: absolute;
-  border: 2px dashed var(--balloon-orange);
-  background: rgba(234, 88, 12, 0.14);
+  border: 2px dashed var(--balloon-indigo);
+  background: rgba(49, 46, 129, 0.14);
   pointer-events: none;
 }
 
@@ -555,6 +555,30 @@ tr.selected-row {
 .input-inline:focus {
   outline: none;
   border-color: var(--abb-red);
+}
+
+.remark-ok {
+  background: #dcfce7 !important;
+  color: #15803d !important;
+  border-color: #16a34a !important;
+  font-weight: 700;
+  text-align: center;
+}
+
+.remark-not-ok {
+  background: #fee2e2 !important;
+  color: #b91c1c !important;
+  border-color: #dc2626 !important;
+  font-weight: 700;
+  text-align: center;
+}
+
+.nm-merged-cell {
+  text-align: center;
+  background: #f1f5f9;
+  color: #475569;
+  font-weight: 600;
+  font-style: italic;
 }
 
 .toolbar {

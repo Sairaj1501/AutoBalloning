@@ -173,6 +173,7 @@ class ReportRow(BaseModel):
     tolerance: str = ""
     min_limit: str = ""
     max_limit: str = ""
+    unit: str = ""
     checking_method: str = ""
     actual_dim_1: str = ""
     actual_dim_2: str = ""
@@ -181,6 +182,7 @@ class ReportRow(BaseModel):
     actual_dim_5: str = ""
     supplier_remark: str = ""
     abb_remark: str = ""
+    not_measurable: bool = False
     # Traceability fields (kept synced with central DetectionItem registry; not extra report columns)
     detection_id: str = ""
     zone: str = ""
@@ -236,6 +238,7 @@ class JobRecord(BaseModel):
     drawing_metadata: Dict[str, str] = Field(default_factory=dict)
     report_metadata: ReportMetadata = Field(default_factory=ReportMetadata)
     general_tolerance_standard: str = ""
+    balloon_scale: float = 1.0
     outputs: Dict[str, str] = Field(default_factory=dict)  # combined, ballooned_drawing, inspection_report, inspection_report_xlsx, debug_pdf
 
 

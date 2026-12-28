@@ -383,7 +383,7 @@ def detect_dimensions_with_audit(
             non_dim_reason = "Non-dimension pattern: Negative coordinate value"
         elif _is_adjacent_view_label_number(sp, label_spans):
             non_dim_reason = "Non-dimension pattern: Digit belonging to adjacent SCALE/DETAIL/Point label"
-        elif any(
+        elif re.search(r"\b[O0][B8]S\s*[-:]?\s*\d{3}\b", txt, re.IGNORECASE) or any(
             k in txt.lower()
             for k in (
                 "iso ", "iso2", "en 10149", "9adh", "kg", "mm²", "mm2",
@@ -440,7 +440,7 @@ def detect_dimensions_with_audit(
                 category="Angular Tolerance",
                 parameter="Angular Tolerance",
                 specification=m.group(1).strip(),
-                checking_method="Bevel Protractor / CMM",
+                checking_method="Angle Protractor",
                 page_number=ctx.page_number,
                 raw_text=txt,
                 nominal=m.group(1).strip(),

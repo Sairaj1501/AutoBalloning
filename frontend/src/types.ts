@@ -102,6 +102,7 @@ export interface ReportRow {
   tolerance: string;
   min_limit?: string;
   max_limit?: string;
+  unit?: string;
   checking_method: string;
   actual_dim_1: string;
   actual_dim_2: string;
@@ -110,6 +111,7 @@ export interface ReportRow {
   actual_dim_5: string;
   supplier_remark: string;
   abb_remark: string;
+  not_measurable?: boolean;
   detection_id?: string;
   zone?: string;
   category?: string;
@@ -163,5 +165,6 @@ export interface JobRecord {
   drawing_metadata?: Record<string, string>;
   report_metadata?: ReportMetadata;
   general_tolerance_standard?: string;
+  balloon_scale?: number;
   outputs: Record<string, string>;
 }

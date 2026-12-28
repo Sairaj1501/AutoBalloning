@@ -245,7 +245,13 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
         _set_stage(job, ProcessingStage.NUMBERING, "running", 88, "Assigning unified 1..N IDs and optimizing circular placement...")
         numbered = assign_sequential_numbers(all_detections, job.pages)
         page_sizes = {p.page_number: (p.width, p.height) for p in job.pages}
-        overlap_count = compute_balloon_positions(numbered, page_sizes, geom_contexts, spans)
+        overlap_count = compute_balloon_positions(
+            numbered,
+            page_sizes,
+            geom_contexts,
+            spans,
+            balloon_scale=job.balloon_scale,
+        )
         job.detections = numbered
         _set_stage(
             job,
@@ -278,6 +284,7 @@ def run_processing_pipeline(job: JobRecord, pdf_path: str) -> JobRecord:
             job.report_rows,
             drawing_metadata=job.drawing_metadata,
             report_metadata=job.report_metadata,
+            balloon_scale=job.balloon_scale,
         )
         job.outputs.update(exported)
         _set_stage(job, ProcessingStage.REPORT_GENERATION, "completed", 98, "Generated ballooned PDF & ABB report (PDF/XLSX)")
@@ -336,8 +343,14 @@ def rebuild_outputs_after_edit(
         page_sizes,
         geom_contexts,
         force_auto=force_auto,
+        balloon_scale=job.balloon_scale,
     )
-    collisions_by_id = check_balloon_collisions(job.detections, page_sizes, geom_contexts)
+    collisions_by_id = check_balloon_collisions(
+        job.detections,
+        page_sizes,
+        geom_contexts,
+        balloon_scale=job.balloon_scale,
+    )
     extra_warnings: List[str] = []
     if collisions_by_id:
         overlap_count = max(overlap_count, len(collisions_by_id))
@@ -361,6 +374,7 @@ def rebuild_outputs_after_edit(
             rr.actual_dim_5 = old.actual_dim_5
             rr.supplier_remark = old.supplier_remark
             rr.abb_remark = old.abb_remark
+            rr.not_measurable = old.not_measurable
     job.report_rows = rebuilt_rows
 
     out_dir = get_output_dir(job.job_id)
@@ -376,6 +390,7 @@ def rebuild_outputs_after_edit(
         job.report_rows,
         drawing_metadata=job.drawing_metadata,
         report_metadata=job.report_metadata,
+        balloon_scale=job.balloon_scale,
     )
     for lk in ("combined_landscape",):
         job.outputs.pop(lk, None)

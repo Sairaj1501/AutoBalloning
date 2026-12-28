@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { LayoutDashboard, Upload, Cpu, Eye, FileCheck } from "lucide-react";
 import { JobRecord } from "./types";
-import { fetchJob, fetchJobs, uploadDrawingPdf } from "./api";
+import { fetchJob, fetchJobs, deleteJob, uploadDrawingPdf } from "./api";
 import { DashboardPage } from "./pages/DashboardPage";
 import { UploadPage } from "./pages/UploadPage";
 import { ProcessingPage } from "./pages/ProcessingPage";
@@ -60,6 +60,14 @@ export const App: React.FC = () => {
   const handleJobUpdated = (updated: JobRecord) => {
     setActiveJob(updated);
     setJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    await deleteJob(jobId);
+    setJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    if (activeJob?.job_id === jobId) {
+      setActiveJob(null);
+    }
   };
 
   const isCompleted = activeJob?.current_stage === "completed";
@@ -127,6 +135,7 @@ export const App: React.FC = () => {
               setActiveJob(job);
               setTab(target);
             }}
+            onDeleteJob={handleDeleteJob}
           />
         )}
         {tab === "upload" && <UploadPage onStartProcessing={handleStartProcessing} />}

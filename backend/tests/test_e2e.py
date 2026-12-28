@@ -358,7 +358,14 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert rows[1]["sr_no"] == "2" and rows[1]["parameter"] == "Surface Code" and rows[1]["specification"] == "Natural surface code"
     assert rows[2]["sr_no"] == "3" and rows[2]["parameter"] == "Surface Treatment"
 
-    # Inline edit report rows (Actual Dimensions 1..5, Supplier Remark, ABB Remark) & verify Excel/PDF persistence
+    # Inline edit report rows:
+    # - Most recent reading (5->1) evaluates Supplier Remark OK (green) / NOT OK (red) against Min/Max
+    # - Not Measurable merges Actual Dimension 1..5 in Excel & PDF
+    dim17_indices = [i for i, r in enumerate(rows) if (r.get("specification") or "").strip() == "17"]
+    assert len(dim17_indices) >= 2
+    idx_17_a, idx_17_b = dim17_indices[0], dim17_indices[1]
+    row_15_idx_list = next(i for i, r in enumerate(rows) if (r.get("specification") or "").strip() == "15")
+
     edited_rows = list(rows)
     edited_rows[3] = {
         **edited_rows[3],
@@ -367,8 +374,30 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
         "supplier_remark": "OK",
         "abb_remark": "Verified",
     }
+    edited_rows[idx_17_a] = {
+        **edited_rows[idx_17_a],
+        "actual_dim_1": "17.05",
+        "actual_dim_2": "99.9",
+        "supplier_remark": "",
+        "abb_remark": "",
+    }
+    edited_rows[idx_17_b] = {
+        **edited_rows[idx_17_b],
+        "actual_dim_1": "99.9",
+        "actual_dim_2": "17.05",
+        "supplier_remark": "",
+        "abb_remark": "",
+    }
+    edited_rows[row_15_idx_list] = {
+        **edited_rows[row_15_idx_list],
+        "not_measurable": True,
+    }
     r_rows = client.patch(f"/api/jobs/{job_id}/report-rows", json=edited_rows)
     assert r_rows.status_code == 200
+    patched_rows = r_rows.json()["report_rows"]
+    assert patched_rows[idx_17_a]["supplier_remark"] == "NOT OK"
+    assert patched_rows[idx_17_b]["supplier_remark"] == "OK"
+    assert patched_rows[row_15_idx_list]["not_measurable"] is True
 
     # Test apply-iso2768 class switch cleanly
     r_iso = client.post(f"/api/jobs/{job_id}/apply-iso2768", json={"standard": "DIN ISO 2768-cK"})
@@ -427,35 +456,58 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     ws = wb.active
     assert ws["E1"].value == "INSPECTION REPORT"
     assert "ABB Test Supplier" in str(ws["A4"].value)
-    assert "PO-991" in str(ws["H4"].value)
+    assert "PO-991" in str(ws["I4"].value)
     assert ws["A7"].value == "SR. NO."
     assert ws["B7"].value == "Parameter"
     assert ws["C7"].value == "Specification"
     assert ws["D7"].value == "Tolerance"
     assert ws["D8"].value == "Tol" and ws["E8"].value == "Min" and ws["F8"].value == "Max"
-    assert ws["G7"].value == "Checking Method"
-    assert ws["H8"].value == 1 and ws["L8"].value == 5
+    assert ws["G7"].value == "Unit"
+    assert ws["H7"].value == "Checking Method"
+    assert ws["I8"].value == 1 and ws["M8"].value == 5
     assert ws["B9"].value == "Material Specification"
     assert ws["B10"].value == "Surface Code"
     assert ws["B11"].value == "Surface Treatment"
-    assert ws["H12"].value == "17.05"
-    assert ws["M12"].value == "OK"
-    assert ws["N12"].value == "Verified"
+    assert ws["I12"].value == "17.05"
+    assert ws["N12"].value == "OK"
+    assert ws["O12"].value == "Verified"
 
-    # Verify Min/Max values computed from Specification and Tolerance in Excel
+    # Verify Min/Max values & Unit column (and stripped unit text from Spec/Tol/Min/Max) in Excel
     row_15_idx = next(
-        r for r in range(9, 30) if "15" in str(ws.cell(r, 3).value or "") and "±0.1" in str(ws.cell(r, 4).value or "")
+        r for r in range(9, 30) if str(ws.cell(r, 3).value or "").strip() == "15" and "±0.1" in str(ws.cell(r, 4).value or "")
     )
-    assert ws.cell(row_15_idx, 5).value == "14.9 mm"
-    assert ws.cell(row_15_idx, 6).value == "15.1 mm"
+    assert str(ws.cell(row_15_idx, 5).value) == "14.9"
+    assert str(ws.cell(row_15_idx, 6).value) == "15.1"
+    assert ws.cell(row_15_idx, 7).value == "mm"
+    assert ws.cell(row_15_idx, 9).value == "Not Measurable"
+    assert f"I{row_15_idx}:M{row_15_idx}" in {str(rng) for rng in ws.merged_cells.ranges}
 
-    # Check ReportLab PDF contains Tol/Min/Max inside Tolerance & no Characteristic Description
+    xl_17_a = 9 + idx_17_a
+    xl_17_b = 9 + idx_17_b
+    assert ws.cell(xl_17_a, 14).value == "NOT OK"
+    assert str(ws.cell(xl_17_a, 14).fill.fgColor.rgb or "").endswith("FEE2E2")
+    assert ws.cell(xl_17_b, 14).value == "OK"
+    assert str(ws.cell(xl_17_b, 14).fill.fgColor.rgb or "").endswith("DCFCE7")
+
+    # Check ReportLab PDF contains Tol/Min/Max/Unit, Not Measurable merged row, NOT OK/OK, & no Characteristic Description
     with pdfplumber.open(str(tmp_path / "inspection_report.pdf")) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-        for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Tol", "Min", "Max", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
+        for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Tol", "Min", "Max", "Unit", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
             assert col in text, f"Missing '{col}' in ABB report PDF"
-        assert "14.9 mm" in text and "15.1 mm" in text
+        assert "Not Measurable" in text
+        assert "NOT OK" in text
         assert "Characteristic Description" not in text
+        tables = pdf.pages[0].extract_tables()
+        row_15_cells = next(
+            row
+            for tbl in tables
+            for row in tbl
+            if row and len(row) >= 7 and (row[2] or "").strip() == "15"
+        )
+        assert row_15_cells[3].strip() == "±0.1"
+        assert row_15_cells[4].strip() == "14.9"
+        assert row_15_cells[5].strip() == "15.1"
+        assert row_15_cells[6].strip() == "mm"
 
     # Test reset & auto rearrange endpoints
     assert client.post(f"/api/jobs/{job_id}/balloons/rearrange").status_code == 200
@@ -511,25 +563,28 @@ def test_tolerance_based_checking_method() -> None:
     """Verify tolerance-based Checking Method selection for dimensional characteristics."""
     from app.core.engineering_notes_detector import default_checking_method
 
-    # < 0.1 mm -> Micrometer
+    # < 0.1 mm -> Micrometer (linear/diameter); Radius always defaults to Radius Gauge
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.05") == "Micrometer"
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="+0.08 / -0.02 mm") == "Micrometer"
-    assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="±0,09") == "Micrometer"
+    assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="±0,09") == "Radius Gauge"
+    assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="") == "Radius Gauge"
 
-    # 0.1 to 1.0 mm -> Vernier / Height Gauge
+    # 0.1 <= tol < 1.0 mm -> Vernier / Height Gauge
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.1") == "Vernier / Height Gauge"
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="±0.2 mm") == "Vernier / Height Gauge"
     assert default_checking_method("chamfer", DetectionType.DIMENSION, tolerance="±0.5") == "Vernier / Height Gauge"
-    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±1.0") == "Vernier / Height Gauge"
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.9") == "Vernier / Height Gauge"
     assert default_checking_method("depth", DetectionType.DIMENSION, tolerance="+0.3 / -0.1") == "Vernier / Height Gauge"
 
-    # > 1.0 mm -> Measuring Tape
+    # >= 1.0 mm -> Measuring Tape
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±1.0") == "Measuring Tape"
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±1.2") == "Measuring Tape"
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±2.0 mm") == "Measuring Tape"
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="+1.5 / -0.2") == "Measuring Tape"
 
-    # Non-dimensional & excluded types retain specialized checking methods
-    assert default_checking_method("angular", DetectionType.DIMENSION, tolerance="±0.05°") == "Bevel Protractor / CMM"
+    # Angles default to Angle Protractor; other non-linear types keep specialized methods
+    assert default_checking_method("angular", DetectionType.DIMENSION, tolerance="±0.05°") == "Angle Protractor"
+    assert default_checking_method("compound", DetectionType.DIMENSION, tolerance="±0.5°") == "Angle Protractor"
     assert default_checking_method("thread", DetectionType.DIMENSION, tolerance="±0.05") == "Thread Plug / Ring Gauge"
     assert default_checking_method("gdt", DetectionType.GDT, tolerance="0.05") == "CMM / Surface Plate & Dial Gauge"
     assert default_checking_method("material", DetectionType.MATERIAL, tolerance="±0.05") == "Material Certificate (EN 10204 3.1)"
@@ -540,7 +595,7 @@ def test_tolerance_based_checking_method() -> None:
 
 
 def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
-    """Verify capsule-framed dimensions become critical Red rhombus balloons while normal ones use Orange circles."""
+    """Verify capsule-framed dimensions become critical Red rhombus balloons while normal ones use Dark Indigo circles."""
     cap_pdf = tmp_path / "capsule_abb.pdf"
     doc = fitz.open()
     pg = doc.new_page(width=842, height=1191)
@@ -587,7 +642,7 @@ def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
     if rect_dim is not None:
         assert rect_dim["is_critical"] is False
 
-    # Verify exported PDF contains Red rhombus drawings for critical and Orange circles for normal
+    # Verify exported PDF contains Red rhombus drawings for critical and Dark Indigo circles for normal
     exp = client.get(f"/api/jobs/{job['job_id']}/export/ballooned_drawing_portrait")
     assert exp.status_code == 200
     out_doc = fitz.open(stream=exp.content, filetype="pdf")
@@ -602,14 +657,33 @@ def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
             or sum(1 for it in d.get("items", []) if it[0] == "l") == 4
         )
     ]
-    orange_circles = [
+    indigo_circles = [
         d for d in drawings
-        if d.get("color") and abs(d["color"][0] - 234.0 / 255.0) < 0.03 and abs(d["color"][1] - 88.0 / 255.0) < 0.03
+        if d.get("color")
+        and abs(d["color"][0] - 49.0 / 255.0) < 0.03
+        and abs(d["color"][1] - 46.0 / 255.0) < 0.03
+        and abs(d["color"][2] - 129.0 / 255.0) < 0.03
         and any(it[0] == "c" for it in d.get("items", []))
     ]
     assert len(red_rhombuses) >= 1
-    assert len(orange_circles) >= 1
+    assert len(indigo_circles) >= 1
     out_doc.close()
+
+    # Verify PATCH /balloon-size scales balloons cleanly in exported PDF
+    r_sz = client.patch(f"/api/jobs/{job['job_id']}/balloon-size", json={"balloon_scale": 1.5})
+    assert r_sz.status_code == 200
+    assert r_sz.json()["balloon_scale"] == 1.5
+    exp_big = client.get(f"/api/jobs/{job['job_id']}/export/ballooned_drawing_portrait")
+    assert exp_big.status_code == 200
+    big_doc = fitz.open(stream=exp_big.content, filetype="pdf")
+    big_circles = [
+        d for d in (big_doc[0].get_drawings() or [])
+        if d.get("color")
+        and abs(d["color"][0] - 49.0 / 255.0) < 0.03
+        and any(it[0] == "c" for it in d.get("items", []))
+    ]
+    assert big_circles and big_circles[0]["rect"].width >= 18.0
+    big_doc.close()
 
 
 def test_compute_min_max_limits_all_formats() -> None:
@@ -623,3 +697,46 @@ def test_compute_min_max_limits_all_formats() -> None:
     assert compute_min_max_limits("20 mm", "-0.05", "linear") == ("19.95 mm", "20 mm")
     assert compute_min_max_limits("Slot 6.2 x 24.2 mm", "±0.5 mm", "slot") == ("5.7 x 23.7 mm", "6.7 x 24.7 mm")
     assert compute_min_max_limits("45°", "±0°30'", "angular", "deg") == ("44°30'", "45°30'")
+
+
+def test_obs_surface_code_resolution_and_detection(tmp_path: Path) -> None:
+    """Verify ABB OBS 101..993 codes resolve to their official descriptions at SR. NO. 2 Surface Code without generating false dims."""
+    from app.core.engineering_notes_detector import OBS_SURFACE_CODES, resolve_obs_surface_code
+
+    assert len(OBS_SURFACE_CODES) >= 100
+    assert resolve_obs_surface_code("OBS 101") == "OBS 101 - Sand blasting"
+    assert resolve_obs_surface_code("OBS 401") == "OBS 401 - Primer RAL 7035 (light grey)"
+    assert resolve_obs_surface_code("OBS 601") == "OBS 601 - High polish galvanising and passivation"
+    assert resolve_obs_surface_code("OBS990") == "OBS 990 - Combined Process for steel"
+    assert resolve_obs_surface_code("0BS-607") == "OBS 607 - High polish nikel plating"
+
+    obs_pdf = tmp_path / "obs_surface_abb.pdf"
+    doc = fitz.open()
+    pg = doc.new_page(width=842, height=1191)
+    sh = pg.new_shape()
+    sh.draw_rect(fitz.Rect(28, 28, 814, 1163))
+    sh.draw_rect(fitz.Rect(580, 40, 800, 380))
+    sh.draw_line(fitz.Point(200, 420), fitz.Point(340, 420))
+    sh.finish(color=(0, 0, 0), width=1.0)
+    sh.commit()
+
+    pg.insert_text(fitz.Point(260, 415), "25", fontsize=10, rotate=90)
+    pg.insert_text(fitz.Point(665, 200), "STEEL SHEET EN 10149-2 S355MC", fontsize=8, rotate=90)
+    pg.insert_text(fitz.Point(685, 220), "Surface code", fontsize=8, rotate=90)
+    pg.insert_text(fitz.Point(698, 220), "OBS 601", fontsize=8, rotate=90)
+    doc.save(str(obs_pdf))
+    doc.close()
+
+    client = TestClient(app)
+    job = _run_upload_job(client, obs_pdf)
+    assert job["current_stage"] == "completed", job.get("error_message")
+    rows = job["report_rows"]
+    assert rows[1]["sr_no"] == "2"
+    assert rows[1]["parameter"] == "Surface Code"
+    assert rows[1]["specification"] == "OBS 601 - High polish galvanising and passivation"
+    assert not any("601" in (d.get("nominal") or "") for d in job["detections"] if d["type"] == "Dim")
+
+    # Verify DELETE /api/jobs/{job_id} deletes persisted files & returns 404 thereafter
+    r_del = client.delete(f"/api/jobs/{job['job_id']}")
+    assert r_del.status_code == 200 and r_del.json()["deleted"] == job["job_id"]
+    assert client.get(f"/api/jobs/{job['job_id']}").status_code == 404

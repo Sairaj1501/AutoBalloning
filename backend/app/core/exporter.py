@@ -60,6 +60,7 @@ def export_pdfs(
     report_rows: List[ReportRow],
     drawing_metadata: Dict[str, str] | None = None,
     report_metadata: Optional[ReportMetadata] = None,
+    balloon_scale: float = 1.0,
 ) -> Dict[str, str]:
     """Generate Separate PDFs (Landscape & Portrait Drawing + Portrait & Landscape Report), Excel (.xlsx), and Combined PDF."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -72,11 +73,12 @@ def export_pdfs(
     report_xlsx_path = output_dir / "Inspection_Report.xlsx"
     combined_path = output_dir / "Combined_Ballooned_Drawing_and_Report.pdf"
 
-    # 1. Render unified circular vector balloons onto a copy of the original PDF
+    # 1. Render unified circular/rhombus vector balloons onto a copy of the original PDF
     render_balloons_onto_pdf(
         input_pdf_path,
         str(ballooned_full_tmp),
         detections,
+        balloon_scale=balloon_scale,
     )
 
     # 2. Export drawing pages in both Landscape (default download) and Portrait

@@ -19,6 +19,7 @@ interface PdfViewerProps {
   dragEnabled?: boolean;
   onMoveBalloon?: (detId: string, newPos: [number, number]) => void;
   scale?: number;
+  balloonScale?: number;
   showBalloons?: boolean;
 }
 
@@ -32,9 +33,10 @@ function hasBalloonCollision(
   detId: string,
   cx: number,
   cy: number,
-  pageDets: DetectionItem[]
+  pageDets: DetectionItem[],
+  balloonScale: number = 1.0
 ): string | null {
-  const r = 7.5;
+  const r = 7.5 * balloonScale;
   for (const other of pageDets) {
     if (other.id !== detId && other.balloon_pos && other.balloon_pos.length === 2) {
       const d = Math.hypot(other.balloon_pos[0] - cx, other.balloon_pos[1] - cy);
@@ -62,6 +64,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   dragEnabled = true,
   onMoveBalloon,
   scale = 1.25,
+  balloonScale = 1.0,
   showBalloons = true,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -293,7 +296,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               if (!bPos || bPos.length !== 2) return null;
               const [cx, cy] = bPos;
               const { dist, nx, ny } = nearestPointOnBox(cx, cy, det.bbox);
-              const r = 7.2;
+              const r = 7.2 * balloonScale;
               if (dist <= r + 9.0) return null;
               const dx = nx - cx;
               const dy = ny - cy;
@@ -307,7 +310,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                   y1={(cy + uy * r) * scale}
                   x2={(nx - ux * 2.5) * scale}
                   y2={(ny - uy * 2.5) * scale}
-                  stroke={det.is_critical ? "#FF000F" : "#EA580C"}
+                  stroke={det.is_critical ? "#FF000F" : "#312E81"}
                   strokeWidth={1.25}
                 />
               );
@@ -329,8 +332,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             : det.balloon_pos;
           const collisionMsg =
             activePos && activePos.length === 2
-              ? hasBalloonCollision(det.id, activePos[0], activePos[1], pageDetections)
+              ? hasBalloonCollision(det.id, activePos[0], activePos[1], pageDetections, balloonScale)
               : null;
+          const pinSize = Math.round(20 * balloonScale);
+          const pinFontSize = Math.max(8, Math.round(10 * balloonScale));
 
           return (
             <React.Fragment key={det.id}>
@@ -357,6 +362,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                   style={{
                     left: activePos[0] * scale,
                     top: activePos[1] * scale,
+                    width: pinSize,
+                    height: pinSize,
+                    fontSize: pinFontSize,
                   }}
                   title={
                     collisionMsg

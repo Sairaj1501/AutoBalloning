@@ -4,10 +4,11 @@ from copy import copy
 from pathlib import Path
 import html
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
+from openpyxl.styles import Font as XLFont, PatternFill
 from openpyxl.utils import get_column_letter
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -24,7 +25,7 @@ from .text_extractor import TextSpan
 ABB_LOGO_PNG = Path(__file__).resolve().parent.parent / "assets" / "abb-logo.png"
 ABB_TEMPLATE_XLSX = Path(__file__).resolve().parent.parent / "assets" / "Inspection_Report_Template.xlsx"
 ABB_RED_HEX = "#FF000F"
-BALLOON_ORANGE_HEX = "#EA580C"
+BALLOON_INDIGO_HEX = "#312E81"
 ABB_CHARCOAL_HEX = "#1F2328"
 
 
@@ -167,8 +168,114 @@ def _clean_blank(val: Optional[str]) -> str:
     return val.strip()
 
 
+def infer_report_unit(
+    det_type: DetectionType,
+    subtype: str,
+    specification: str,
+    tolerance: str,
+    raw_unit: str = "",
+) -> str:
+    """Return clean display unit ('mm' or 'degree') for dimensional/applicable rows."""
+    sub = (subtype or "").lower()
+    ru = (raw_unit or "").strip().lower()
+    combined = f"{specification} {tolerance}"
+    if det_type == DetectionType.DIMENSION:
+        if sub == "thread" and "mm" not in tolerance.lower() and "°" not in combined:
+            return ""
+        if ru in ("deg", "degree", "degrees") or sub in ("angular", "compound") or "°" in combined or "º" in combined:
+            return "degree"
+        if ru == "mm" or "mm" in combined.lower() or sub in (
+            "linear", "diameter", "radius", "slot", "chamfer", "depth", "reference"
+        ):
+            return "mm"
+        return ""
+    if det_type == DetectionType.GDT and "mm" in tolerance.lower():
+        return "mm"
+    return ""
+
+
+def strip_unit_for_report(val: str, report_unit: str) -> str:
+    """Remove redundant 'mm' / '°' / 'deg' markers when a dedicated Unit column carries them."""
+    s = (val or "").strip()
+    if not s or not report_unit:
+        return s
+    s = re.sub(r"\s*mm\b", "", s, flags=re.IGNORECASE)
+    if report_unit == "degree":
+        s = re.sub(r"(\d)\s*[°º](?!\s*\d)", r"\1", s)
+        s = re.sub(r"\s*\bdeg(?:rees?)?\b", "", s, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _parse_bound_number(val_str: str) -> Optional[float]:
+    """Parse scalar or degree-minute (e.g. 44°30') bound string to float."""
+    s = re.sub(r"(\d),(\d)", r"\1.\2", (val_str or "").strip())
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("−", "-").replace("–", "-")
+    if not s:
+        return None
+    m_dm = re.match(r"^([+-]?\d+)\s*[°º]\s*(\d+)\s*['′]$", s)
+    if m_dm:
+        d = int(m_dm.group(1))
+        mins = int(m_dm.group(2))
+        return d - mins / 60.0 if d < 0 else d + mins / 60.0
+    m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", s)
+    return float(m_num.group(1)) if m_num else None
+
+
+def evaluate_supplier_remark_for_row(row: ReportRow) -> None:
+    """Auto-evaluate most recent actual reading (5->1) against Min/Max -> 'OK' or 'NOT OK' in Supplier Remark."""
+    if row.not_measurable:
+        for k in ("actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"):
+            setattr(row, k, "")
+        if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
+            row.supplier_remark = ""
+        return
+
+    readings = [
+        (getattr(row, f"actual_dim_{k}", "") or "").strip()
+        for k in range(5, 0, -1)
+    ]
+    latest = next((v for v in readings if v), "")
+    if not latest:
+        if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
+            row.supplier_remark = ""
+        return
+
+    min_s = (row.min_limit or "").strip()
+    max_s = (row.max_limit or "").strip()
+    if not min_s or not max_s:
+        return
+
+    # Support dual-axis Slot bounds ("5.7 x 23.7" .. "6.7 x 24.7") as well as single scalar bounds
+    if "x" in min_s.lower() and "x" in max_s.lower():
+        min_parts = re.split(r"\s*[x×]\s*", min_s, flags=re.IGNORECASE)
+        max_parts = re.split(r"\s*[x×]\s*", max_s, flags=re.IGNORECASE)
+        val_parts = re.split(r"\s*[x×]\s*", latest, flags=re.IGNORECASE)
+        lo_nums = [_parse_bound_number(p) for p in min_parts]
+        hi_nums = [_parse_bound_number(p) for p in max_parts]
+        v_nums = [_parse_bound_number(p) for p in val_parts]
+        if len(lo_nums) >= 2 and len(hi_nums) >= 2 and all(x is not None for x in lo_nums[:2] + hi_nums[:2]):
+            if len(v_nums) >= 2 and v_nums[0] is not None and v_nums[1] is not None:
+                in_tol = (
+                    (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
+                    and (lo_nums[1] - 1e-9) <= v_nums[1] <= (hi_nums[1] + 1e-9)
+                )
+                row.supplier_remark = "OK" if in_tol else "NOT OK"
+            elif len(v_nums) == 1 and v_nums[0] is not None:
+                in_tol = (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
+                row.supplier_remark = "OK" if in_tol else "NOT OK"
+        return
+
+    lo = _parse_bound_number(min_s)
+    hi = _parse_bound_number(max_s)
+    val = _parse_bound_number(latest)
+    if lo is None or hi is None or val is None:
+        return
+    lo_b, hi_b = min(lo, hi), max(lo, hi)
+    row.supplier_remark = "OK" if (lo_b - 1e-9) <= val <= (hi_b + 1e-9) else "NOT OK"
+
+
 def build_report_rows(detections: List[DetectionItem]) -> List[ReportRow]:
-    """Build exact 12-column ABB Inspection Report rows from numbered characteristics (1..N)."""
+    """Build exact 15-column ABB Inspection Report rows from numbered characteristics (1..N)."""
     rows: List[ReportRow] = []
 
     def sort_key(d: DetectionItem):
@@ -180,23 +287,25 @@ def build_report_rows(detections: List[DetectionItem]) -> List[ReportRow]:
     for d in sorted(detections, key=sort_key):
         if not d.balloon_no:
             continue
-        spec = _clean_blank(d.specification) or _clean_blank(d.nominal) or d.raw_text.strip()
-        tol = _clean_blank(d.tolerance)
-        min_lim = _clean_blank(d.min_limit)
-        max_lim = _clean_blank(d.max_limit)
-        if (not min_lim or not max_lim) and tol and d.type == DetectionType.DIMENSION:
-            c_min, c_max = compute_min_max_limits(spec, tol, d.subtype, d.unit)
-            min_lim = min_lim or c_min
-            max_lim = max_lim or c_max
-        chk = _clean_blank(d.checking_method) or default_checking_method(d.subtype, d.type, tolerance=tol)
+        spec_raw = _clean_blank(d.specification) or _clean_blank(d.nominal) or d.raw_text.strip()
+        tol_raw = _clean_blank(d.tolerance)
+        min_raw = _clean_blank(d.min_limit)
+        max_raw = _clean_blank(d.max_limit)
+        if (not min_raw or not max_raw) and tol_raw and d.type == DetectionType.DIMENSION:
+            c_min, c_max = compute_min_max_limits(spec_raw, tol_raw, d.subtype, d.unit)
+            min_raw = min_raw or c_min
+            max_raw = max_raw or c_max
+        chk = _clean_blank(d.checking_method) or default_checking_method(d.subtype, d.type, tolerance=tol_raw)
+        rep_unit = infer_report_unit(d.type, d.subtype, spec_raw, tol_raw, d.unit)
         rows.append(
             ReportRow(
                 sr_no=d.balloon_no,
                 parameter=_infer_parameter(d),
-                specification=spec,
-                tolerance=tol,
-                min_limit=min_lim,
-                max_limit=max_lim,
+                specification=strip_unit_for_report(spec_raw, rep_unit),
+                tolerance=strip_unit_for_report(tol_raw, rep_unit),
+                min_limit=strip_unit_for_report(min_raw, rep_unit),
+                max_limit=strip_unit_for_report(max_raw, rep_unit),
+                unit=rep_unit,
                 checking_method=chk,
                 actual_dim_1="",
                 actual_dim_2="",
@@ -228,13 +337,13 @@ def generate_inspection_report_xlsx(
     rows: List[ReportRow],
     report_meta: Optional[ReportMetadata] = None,
 ) -> None:
-    """Populate exact ABB Inspection Report.xls template (expanded to 14 cols with Tol/Min/Max) with logo, rows, and footer."""
+    """Populate exact ABB Inspection Report.xls template (15 cols with Tol/Min/Max + Unit) with logo, rows, and footer."""
     wb = openpyxl.load_workbook(str(ABB_TEMPLATE_XLSX))
     ws = wb.active
     meta = report_meta or ReportMetadata()
 
     def _map_old_col(c: int) -> int:
-        return c if c <= 4 else c + 2
+        return c if c <= 4 else c + 3
 
     # Snapshot rows 1..8 styles, row 9 data styles, footer rows 25..37 (values, styles, heights, merges), and col widths
     old_col_widths = {c: (ws.column_dimensions[get_column_letter(c)].width or 12.0) for c in range(1, 13)}
@@ -248,6 +357,7 @@ def generate_inspection_report_xlsx(
         row9_old_styles[0],
         row9_old_styles[1],
         row9_old_styles[2],
+        row9_old_styles[3],
         row9_old_styles[3],
         row9_old_styles[3],
         row9_old_styles[3],
@@ -267,37 +377,38 @@ def generate_inspection_report_xlsx(
     for mr in list(ws.merged_cells.ranges):
         if mr.min_row >= 25:
             c0_new = _map_old_col(mr.min_col)
-            c1_new = 14 if mr.max_col == 12 else _map_old_col(mr.max_col)
+            c1_new = 15 if mr.max_col == 12 else _map_old_col(mr.max_col)
             footer_merges.append((mr.min_row - 25, mr.max_row - 25, c0_new, c1_new))
         ws.unmerge_cells(str(mr))
 
-    # Apply mapped column widths across A..N (14 columns)
+    # Apply mapped column widths across A..O (15 columns)
     for old_c, w in old_col_widths.items():
         new_c = _map_old_col(old_c)
         ws.column_dimensions[get_column_letter(new_c)].width = 10.5 if old_c == 4 else w
     ws.column_dimensions["D"].width = 10.5
-    ws.column_dimensions["E"].width = 10.5
-    ws.column_dimensions["F"].width = 10.5
+    ws.column_dimensions["E"].width = 10.0
+    ws.column_dimensions["F"].width = 10.0
+    ws.column_dimensions["G"].width = 8.5
 
-    # Copy top 8 rows' styles into 14-column grid
+    # Copy top 8 rows' styles into 15-column grid
     for r in range(1, 9):
-        for new_c in range(1, 15):
-            old_c = new_c if new_c <= 4 else (4 if new_c in (5, 6) else new_c - 2)
+        for new_c in range(1, 16):
+            old_c = new_c if new_c <= 4 else (4 if new_c in (5, 6, 7) else new_c - 3)
             cell = ws.cell(row=r, column=new_c)
             _apply_style_dict(cell, top_styles[(r, old_c)])
             cell.value = None
 
-    # 1. Populate Header cells & 2-row table headers (Tol | Min | Max under Tolerance)
+    # 1. Populate Header cells & 2-row table headers (Tol | Min | Max under Tolerance, then Unit)
     ws["E1"].value = "INSPECTION REPORT"
     ws["A4"].value = f"Supplier Name :- {meta.supplier_name}" if meta.supplier_name else "Supplier Name :- "
-    ws["H4"].value = f"P.O. No.:- {meta.po_no}" if meta.po_no else "P.O. No.:- "
-    ws["L4"].value = f"Dt:- {meta.po_date}" if meta.po_date else "Dt:-"
+    ws["I4"].value = f"P.O. No.:- {meta.po_no}" if meta.po_no else "P.O. No.:- "
+    ws["M4"].value = f"Dt:- {meta.po_date}" if meta.po_date else "Dt:-"
     ws["A5"].value = f"Drg. No.:- {meta.drg_no}" if meta.drg_no else "Drg. No.:-"
     ws["E5"].value = f"REV. NO. {meta.rev_no}" if meta.rev_no else "REV. NO."
-    ws["H5"].value = f"Inv. No.:- {meta.inv_no}" if meta.inv_no else "Inv. No.:- "
-    ws["L5"].value = f"Dt:- {meta.inv_date}" if meta.inv_date else "Dt:-"
+    ws["I5"].value = f"Inv. No.:- {meta.inv_no}" if meta.inv_no else "Inv. No.:- "
+    ws["M5"].value = f"Dt:- {meta.inv_date}" if meta.inv_date else "Dt:-"
     ws["A6"].value = f"Description:- {meta.description}" if meta.description else "Description:-"
-    ws["H6"].value = f"Inspection Plan:- {meta.inspection_plan}" if meta.inspection_plan else "Inspection Plan:-"
+    ws["I6"].value = f"Inspection Plan:- {meta.inspection_plan}" if meta.inspection_plan else "Inspection Plan:-"
 
     ws["A7"].value = "SR. NO."
     ws["B7"].value = "Parameter"
@@ -306,21 +417,22 @@ def generate_inspection_report_xlsx(
     ws["D8"].value = "Tol"
     ws["E8"].value = "Min"
     ws["F8"].value = "Max"
-    ws["G7"].value = "Checking Method"
-    ws["H7"].value = "Actual Dimension"
+    ws["G7"].value = "Unit"
+    ws["H7"].value = "Checking Method"
+    ws["I7"].value = "Actual Dimension"
     for idx_ad in range(5):
-        ws.cell(row=8, column=8 + idx_ad).value = idx_ad + 1
-    ws["M7"].value = "Supplier Remark"
-    ws["N7"].value = "ABB Remark"
+        ws.cell(row=8, column=9 + idx_ad).value = idx_ad + 1
+    ws["N7"].value = "Supplier Remark"
+    ws["O7"].value = "ABB Remark"
 
     for rng in (
-        "A1:D3", "E1:N3",
-        "A4:G4", "H4:K4", "L4:N4",
-        "A5:D5", "E5:G5", "H5:K5", "L5:N5",
-        "A6:G6", "H6:N6",
+        "A1:D3", "E1:O3",
+        "A4:H4", "I4:L4", "M4:O4",
+        "A5:D5", "E5:H5", "I5:L5", "M5:O5",
+        "A6:H6", "I6:O6",
         "A7:A8", "B7:B8", "C7:C8",
-        "D7:F7", "G7:G8", "H7:L7",
-        "M7:M8", "N7:N8",
+        "D7:F7", "G7:G8", "H7:H8", "I7:M7",
+        "N7:N8", "O7:O8",
     ):
         ws.merge_cells(rng)
 
@@ -343,11 +455,16 @@ def generate_inspection_report_xlsx(
     total_data_slots = max(16, len(rows))
     clear_until = max(37, 9 + total_data_slots + 15)
     for r_idx in range(9, clear_until + 1):
-        for c_idx in range(1, 15):
+        for c_idx in range(1, 16):
             c = ws.cell(row=r_idx, column=c_idx)
             c.value = None
 
     # 4. Write all characteristics into rows 9..(8 + total_data_slots)
+    ok_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    ng_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    nm_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    crit_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+
     for idx in range(total_data_slots):
         r_num = 9 + idx
         row_obj = rows[idx] if idx < len(rows) else None
@@ -359,40 +476,66 @@ def generate_inspection_report_xlsx(
                 row_obj.tolerance,
                 row_obj.min_limit,
                 row_obj.max_limit,
+                row_obj.unit,
                 row_obj.checking_method,
-                row_obj.actual_dim_1,
-                row_obj.actual_dim_2,
-                row_obj.actual_dim_3,
-                row_obj.actual_dim_4,
-                row_obj.actual_dim_5,
+                "Not Measurable" if row_obj.not_measurable else row_obj.actual_dim_1,
+                "" if row_obj.not_measurable else row_obj.actual_dim_2,
+                "" if row_obj.not_measurable else row_obj.actual_dim_3,
+                "" if row_obj.not_measurable else row_obj.actual_dim_4,
+                "" if row_obj.not_measurable else row_obj.actual_dim_5,
                 row_obj.supplier_remark,
                 row_obj.abb_remark,
             ]
             if row_obj
-            else [""] * 14
+            else [""] * 15
         )
         max_lines = 1
-        for c_idx in range(1, 15):
+        for c_idx in range(1, 16):
             cell = ws.cell(row=r_num, column=c_idx)
             _apply_style_dict(cell, row9_styles[c_idx - 1])
             v = vals[c_idx - 1]
             cell.value = int(v) if (c_idx == 1 and v.isdigit()) else (v or None)
             if c_idx == 1 and row_obj:
                 sr_font = copy(cell.font)
-                sr_font.color = "FF000F" if row_obj.is_critical else "EA580C"
+                sr_font.color = "FF000F" if row_obj.is_critical else "312E81"
                 sr_font.bold = True
                 cell.font = sr_font
                 if row_obj.is_critical:
-                    from openpyxl.styles import PatternFill
-                    cell.fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+                    cell.fill = copy(crit_fill)
             al = copy(cell.alignment)
             al.wrap_text = True
+            if c_idx == 7:
+                al.horizontal = "center"
+            if row_obj and row_obj.not_measurable and 9 <= c_idx <= 13:
+                al.horizontal = "center"
+                al.vertical = "center"
+                cell.fill = copy(nm_fill)
+                if c_idx == 9:
+                    cell.font = XLFont(
+                        name=cell.font.name,
+                        size=cell.font.size,
+                        italic=True,
+                        bold=True,
+                        color="475569",
+                    )
+            if row_obj and c_idx == 14:
+                rem_up = (v or "").strip().upper()
+                if rem_up == "OK":
+                    al.horizontal = "center"
+                    cell.fill = copy(ok_fill)
+                    cell.font = XLFont(name=cell.font.name, size=cell.font.size, bold=True, color="15803D")
+                elif rem_up == "NOT OK":
+                    al.horizontal = "center"
+                    cell.fill = copy(ng_fill)
+                    cell.font = XLFont(name=cell.font.name, size=cell.font.size, bold=True, color="B91C1C")
             cell.alignment = al
-            if v and c_idx in (2, 3, 4, 5, 6, 7):
+            if v and c_idx in (2, 3, 4, 5, 6, 8):
                 col_w = ws.column_dimensions[get_column_letter(c_idx)].width or 12
                 lines = max(1, (len(str(v)) // max(8, int(col_w - 1))) + 1)
                 if lines > max_lines:
                     max_lines = lines
+        if row_obj and row_obj.not_measurable:
+            ws.merge_cells(start_row=r_num, start_column=9, end_row=r_num, end_column=13)
         ws.row_dimensions[r_num].height = max(row9_height, 14.5 * max_lines + 4.0)
 
     # 5. Restore footer starting cleanly after data table
@@ -407,7 +550,7 @@ def generate_inspection_report_xlsx(
             _apply_style_dict(cell, st)
             cell.value = val
             if c_idx == 4:
-                for extra_c in (5, 6):
+                for extra_c in (5, 6, 7):
                     ecell = ws.cell(row=target_r, column=extra_c)
                     _apply_style_dict(ecell, st)
                     ecell.value = None
@@ -430,15 +573,15 @@ def generate_inspection_report_xlsx(
     if meta.vendor_representative:
         ws.cell(row=footer_start + 8, column=1).value = f"Vendor Representative :- {meta.vendor_representative}"
     if meta.abb_representative:
-        ws.cell(row=footer_start + 8, column=10).value = f"ABB Representative :- {meta.abb_representative}"
+        ws.cell(row=footer_start + 8, column=11).value = f"ABB Representative :- {meta.abb_representative}"
     qty_vals = [meta.qty_offered, meta.qty_checked, meta.qty_accepted, meta.qty_rejected, meta.qty_rej]
     for q_off, qv in enumerate(qty_vals):
         if qv:
-            ws.cell(row=footer_start + 8 + q_off, column=9).value = qv
+            ws.cell(row=footer_start + 8 + q_off, column=10).value = qv
 
     # 6. Configure multi-page print setup with repeated rows 1..8
     last_footer_row = footer_start + 12
-    ws.print_area = f"A1:N{last_footer_row}"
+    ws.print_area = f"A1:O{last_footer_row}"
     ws.print_title_rows = "1:8"
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
@@ -526,24 +669,45 @@ def generate_inspection_report_pdf(
         parent=cell_style,
         fontName="Helvetica-Bold",
         alignment=1,
-        textColor=colors.HexColor(BALLOON_ORANGE_HEX),
+        textColor=colors.HexColor(BALLOON_INDIGO_HEX),
     )
     sr_critical_style = ParagraphStyle(
         "ABBSrCritVal",
         parent=sr_style,
         textColor=colors.HexColor(ABB_RED_HEX),
     )
+    ok_style = ParagraphStyle(
+        "ABBCellOk",
+        parent=cell_style,
+        fontName="Helvetica-Bold",
+        alignment=1,
+        textColor=colors.HexColor("#15803D"),
+    )
+    ng_style = ParagraphStyle(
+        "ABBCellNg",
+        parent=cell_style,
+        fontName="Helvetica-Bold",
+        alignment=1,
+        textColor=colors.HexColor("#B91C1C"),
+    )
+    nm_style = ParagraphStyle(
+        "ABBCellNm",
+        parent=cell_style,
+        fontName="Helvetica-BoldOblique",
+        alignment=1,
+        textColor=colors.HexColor("#475569"),
+    )
 
     elements = []
 
-    # 14 cols: SR, Param, Spec, Tol, Min, Max, Check, Act 1..5, SuppRem, ABBRem
+    # 15 cols: SR, Param, Spec, Tol, Min, Max, Unit, Check, Act 1..5, SuppRem, ABBRem
     if is_landscape:
         # Usable width = 281 mm (A4 landscape 297mm - 16mm margins)
-        cw = [12 * mm, 29 * mm, 32 * mm, 20 * mm, 18 * mm, 18 * mm, 30 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 31 * mm, 31 * mm]
+        cw = [11 * mm, 27 * mm, 26 * mm, 18 * mm, 17 * mm, 17 * mm, 14 * mm, 28 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 31 * mm, 32 * mm]
         logo_h = 10.5 * mm
     else:
         # Usable width = 196 mm (A4 portrait 210mm - 14mm margins)
-        cw = [10 * mm, 20 * mm, 23 * mm, 15 * mm, 14 * mm, 14 * mm, 22 * mm, 8 * mm, 8 * mm, 8 * mm, 8 * mm, 8 * mm, 20 * mm, 18 * mm]
+        cw = [11 * mm, 19 * mm, 19 * mm, 14 * mm, 12.5 * mm, 12.5 * mm, 10 * mm, 21 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 20.5 * mm, 19 * mm]
         logo_h = 8.5 * mm
 
     if ABB_LOGO_PNG.exists():
@@ -552,23 +716,23 @@ def generate_inspection_report_pdf(
     else:
         logo_cell = Paragraph("<font color='#FF000F'><b>ABB</b></font>", title_style)
 
-    # Top template block (Header Box + Supplier/Drg/Desc metadata grid) matching A1:N6
+    # Top template block (Header Box + Supplier/Drg/Desc metadata grid) matching A1:O6
     top_rows = [
-        [logo_cell, "", "", "", Paragraph("<b>INSPECTION REPORT</b>", title_style), "", "", "", "", "", "", "", "", ""],
+        [logo_cell, "", "", "", Paragraph("<b>INSPECTION REPORT</b>", title_style), "", "", "", "", "", "", "", "", "", ""],
         [
             Paragraph(f"<b>Supplier Name :-</b> {html.escape(rm.supplier_name)}", lbl_style), "", "", "", "", "", "",
-            Paragraph(f"<b>P.O. No.:-</b> {html.escape(rm.po_no)}", lbl_style), "", "", "",
+            Paragraph(f"<b>P.O. No.:-</b> {html.escape(rm.po_no)}", lbl_style), "", "", "", "",
             Paragraph(f"<b>Dt:-</b> {html.escape(rm.po_date)}", lbl_style), "", "",
         ],
         [
             Paragraph(f"<b>Drg. No.:-</b> {html.escape(rm.drg_no)}", lbl_style), "", "", "",
             Paragraph(f"<b>REV. NO.</b> {html.escape(rm.rev_no)}", lbl_style), "", "",
-            Paragraph(f"<b>Inv. No.:-</b> {html.escape(rm.inv_no)}", lbl_style), "", "", "",
+            Paragraph(f"<b>Inv. No.:-</b> {html.escape(rm.inv_no)}", lbl_style), "", "", "", "",
             Paragraph(f"<b>Dt:-</b> {html.escape(rm.inv_date)}", lbl_style), "", "",
         ],
         [
             Paragraph(f"<b>Description:-</b> {html.escape(rm.description)}", lbl_style), "", "", "", "", "", "",
-            Paragraph(f"<b>Inspection Plan:-</b> {html.escape(rm.inspection_plan)}", lbl_style), "", "", "", "", "", "",
+            Paragraph(f"<b>Inspection Plan:-</b> {html.escape(rm.inspection_plan)}", lbl_style), "", "", "", "", "", "", "",
         ],
     ]
     top_tbl = Table(top_rows, colWidths=cw)
@@ -578,16 +742,16 @@ def generate_inspection_report_pdf(
                 ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
                 ("INNERGRID", (0, 0), (-1, -1), 0.6, colors.black),
                 ("SPAN", (0, 0), (3, 0)),
-                ("SPAN", (4, 0), (13, 0)),
+                ("SPAN", (4, 0), (14, 0)),
                 ("SPAN", (0, 1), (6, 1)),
-                ("SPAN", (7, 1), (10, 1)),
-                ("SPAN", (11, 1), (13, 1)),
+                ("SPAN", (7, 1), (11, 1)),
+                ("SPAN", (12, 1), (14, 1)),
                 ("SPAN", (0, 2), (3, 2)),
                 ("SPAN", (4, 2), (6, 2)),
-                ("SPAN", (7, 2), (10, 2)),
-                ("SPAN", (11, 2), (13, 2)),
+                ("SPAN", (7, 2), (11, 2)),
+                ("SPAN", (12, 2), (14, 2)),
                 ("SPAN", (0, 3), (6, 3)),
-                ("SPAN", (7, 3), (13, 3)),
+                ("SPAN", (7, 3), (14, 3)),
                 ("ALIGN", (0, 0), (3, 0), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("TOPPADDING", (0, 0), (-1, -1), 3.5),
@@ -599,7 +763,7 @@ def generate_inspection_report_pdf(
     )
     elements.append(top_tbl)
 
-    # 14-column Main Inspection Table with 2-row repeating header (Tol / Min / Max inside Tolerance)
+    # 15-column Main Inspection Table with 2-row repeating header (Tol / Min / Max inside Tolerance, then Unit)
     table_data = [
         [
             Paragraph("SR. NO.", lbl_center),
@@ -607,6 +771,7 @@ def generate_inspection_report_pdf(
             Paragraph("Specification", lbl_center),
             Paragraph("Tolerance", lbl_center),
             "", "",
+            Paragraph("Unit", lbl_center),
             Paragraph("Checking Method", lbl_center),
             Paragraph("Actual Dimension", lbl_center),
             "", "", "", "",
@@ -618,7 +783,7 @@ def generate_inspection_report_pdf(
             Paragraph("Tol", lbl_center),
             Paragraph("Min", lbl_center),
             Paragraph("Max", lbl_center),
-            "",
+            "", "",
             Paragraph("1", lbl_center),
             Paragraph("2", lbl_center),
             Paragraph("3", lbl_center),
@@ -633,8 +798,33 @@ def generate_inspection_report_pdf(
     for i in range(display_slots):
         if i < len(rows):
             r = rows[i]
+            tbl_r = i + 2
             if r.is_critical:
-                critical_row_styles.append(("BACKGROUND", (0, i + 2), (0, i + 2), colors.HexColor("#FEE2E2")))
+                critical_row_styles.append(("BACKGROUND", (0, tbl_r), (0, tbl_r), colors.HexColor("#FEE2E2")))
+            if r.not_measurable:
+                critical_row_styles.append(("SPAN", (8, tbl_r), (12, tbl_r)))
+                critical_row_styles.append(("BACKGROUND", (8, tbl_r), (12, tbl_r), colors.HexColor("#F1F5F9")))
+                act_cells = [Paragraph("Not Measurable", nm_style), "", "", "", ""]
+            else:
+                act_cells = [
+                    Paragraph(html.escape(r.actual_dim_1), cell_style),
+                    Paragraph(html.escape(r.actual_dim_2), cell_style),
+                    Paragraph(html.escape(r.actual_dim_3), cell_style),
+                    Paragraph(html.escape(r.actual_dim_4), cell_style),
+                    Paragraph(html.escape(r.actual_dim_5), cell_style),
+                ]
+
+            supp_txt = (r.supplier_remark or "").strip()
+            supp_up = supp_txt.upper()
+            if supp_up == "OK":
+                supp_para = Paragraph("OK", ok_style)
+                critical_row_styles.append(("BACKGROUND", (13, tbl_r), (13, tbl_r), colors.HexColor("#DCFCE7")))
+            elif supp_up == "NOT OK":
+                supp_para = Paragraph("NOT OK", ng_style)
+                critical_row_styles.append(("BACKGROUND", (13, tbl_r), (13, tbl_r), colors.HexColor("#FEE2E2")))
+            else:
+                supp_para = Paragraph(html.escape(r.supplier_remark), cell_style)
+
             table_data.append(
                 [
                     Paragraph(html.escape(r.sr_no), sr_critical_style if r.is_critical else sr_style),
@@ -643,18 +833,15 @@ def generate_inspection_report_pdf(
                     Paragraph(html.escape(r.tolerance), cell_style),
                     Paragraph(html.escape(r.min_limit), cell_style),
                     Paragraph(html.escape(r.max_limit), cell_style),
+                    Paragraph(html.escape(r.unit), lbl_center if r.unit else cell_style),
                     Paragraph(html.escape(r.checking_method), cell_style),
-                    Paragraph(html.escape(r.actual_dim_1), cell_style),
-                    Paragraph(html.escape(r.actual_dim_2), cell_style),
-                    Paragraph(html.escape(r.actual_dim_3), cell_style),
-                    Paragraph(html.escape(r.actual_dim_4), cell_style),
-                    Paragraph(html.escape(r.actual_dim_5), cell_style),
-                    Paragraph(html.escape(r.supplier_remark), cell_style),
+                    *act_cells,
+                    supp_para,
                     Paragraph(html.escape(r.abb_remark), cell_style),
                 ]
             )
         else:
-            table_data.append(["" for _ in range(14)])
+            table_data.append(["" for _ in range(15)])
 
     main_tbl = Table(table_data, colWidths=cw, repeatRows=2, splitByRow=1)
     main_tbl.setStyle(
@@ -664,7 +851,7 @@ def generate_inspection_report_pdf(
                 ("INNERGRID", (0, 0), (-1, -1), 0.55, colors.black),
                 ("BACKGROUND", (0, 0), (-1, 1), colors.HexColor("#F5F6F7")),
                 ("SPAN", (3, 0), (5, 0)),
-                ("SPAN", (7, 0), (11, 0)),
+                ("SPAN", (8, 0), (12, 0)),
                 ("LINEBELOW", (0, 1), (-1, 1), 1.1, colors.black),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("TOPPADDING", (0, 0), (-1, -1), 3),
@@ -679,39 +866,39 @@ def generate_inspection_report_pdf(
 
     # Exact Footer Section matching rows 25..37 of Inspection Report.xls
     footer_rows = [
-        [Paragraph(f"<b>Remarks :-</b> {html.escape(rm.remarks)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Visual :-</b> Acceptable / Non Acceptable. {html.escape(rm.visual_status)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Submission Of Raw Material T.C (S) :</b> Yes / No / Ref. No. {html.escape(rm.raw_material_tc)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :-</b> Yes / No / N.A. / Ref. No:- {html.escape(rm.mech_elec_func_test)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Any Other Supporting Documents :-</b> Yes / No / N.A. / Ref . No. {html.escape(rm.other_supporting_docs)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Next Process :-</b> {html.escape(rm.next_process)}", lbl_style)] + [""] * 13,
-        [Paragraph(f"<b>Conclusion:-</b> {html.escape(rm.conclusion)}", lbl_style)] + [""] * 13,
+        [Paragraph(f"<b>Remarks :-</b> {html.escape(rm.remarks)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Visual :-</b> Acceptable / Non Acceptable. {html.escape(rm.visual_status)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Submission Of Raw Material T.C (S) :</b> Yes / No / Ref. No. {html.escape(rm.raw_material_tc)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :-</b> Yes / No / N.A. / Ref. No:- {html.escape(rm.mech_elec_func_test)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Any Other Supporting Documents :-</b> Yes / No / N.A. / Ref . No. {html.escape(rm.other_supporting_docs)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Next Process :-</b> {html.escape(rm.next_process)}", lbl_style)] + [""] * 14,
+        [Paragraph(f"<b>Conclusion:-</b> {html.escape(rm.conclusion)}", lbl_style)] + [""] * 14,
         [
-            Paragraph(f"<b>Vendor Representative :-</b> {html.escape(rm.vendor_representative)}", lbl_style), "", "", "", "", "",
+            Paragraph(f"<b>Vendor Representative :-</b> {html.escape(rm.vendor_representative)}", lbl_style), "", "", "", "", "", "",
             Paragraph("<b>Qty. Offered (Lot Size)</b>", lbl_style), "",
             Paragraph(html.escape(rm.qty_offered), cell_style),
             Paragraph(f"<b>ABB Representative :-</b> {html.escape(rm.abb_representative)}", lbl_style), "", "", "", "",
         ],
         [
-            "", "", "", "", "", "",
+            "", "", "", "", "", "", "",
             Paragraph("<b>Qty Checked as per sampling/I.P. No</b>", lbl_style), "",
             Paragraph(html.escape(rm.qty_checked), cell_style),
             "", "", "", "", "",
         ],
         [
-            "", "", "", "", "", "",
+            "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Accepted</b>", lbl_style), "",
             Paragraph(html.escape(rm.qty_accepted), cell_style),
             "", "", "", "", "",
         ],
         [
-            "", "", "", "", "", "",
+            "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Rejected</b>", lbl_style), "",
             Paragraph(html.escape(rm.qty_rejected), cell_style),
             "", "", "", "", "",
         ],
         [
-            "", "", "", "", "", "",
+            "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Rej.:-</b>", lbl_style), "",
             Paragraph(html.escape(rm.qty_rej), cell_style),
             "", "", "", "", "",
@@ -723,10 +910,10 @@ def generate_inspection_report_pdf(
             [
                 ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
                 ("INNERGRID", (0, 0), (-1, -1), 0.55, colors.black),
-                *[("SPAN", (0, r), (13, r)) for r in range(7)],
-                ("SPAN", (0, 7), (5, 11)),
-                ("SPAN", (9, 7), (13, 11)),
-                *[("SPAN", (6, r), (7, r)) for r in range(7, 12)],
+                *[("SPAN", (0, r), (14, r)) for r in range(7)],
+                ("SPAN", (0, 7), (6, 11)),
+                ("SPAN", (10, 7), (14, 11)),
+                *[("SPAN", (7, r), (8, r)) for r in range(7, 12)],
                 ("VALIGN", (0, 0), (-1, 6), "MIDDLE"),
                 ("VALIGN", (0, 7), (-1, 11), "TOP"),
                 ("TOPPADDING", (0, 0), (-1, -1), 2.5),

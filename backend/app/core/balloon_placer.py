@@ -9,12 +9,12 @@ from .geometry_analyzer import PageGeometryContext
 from .text_extractor import TextSpan
 
 BALLOON_RADIUS = 7.2
-NORMAL_BALLOON_COLOR = (234.0 / 255.0, 88.0 / 255.0, 12.0 / 255.0)  # Vivid Orange (#EA580C)
+NORMAL_BALLOON_COLOR = (49.0 / 255.0, 46.0 / 255.0, 129.0 / 255.0)  # Dark Indigo (#312E81)
 CRITICAL_BALLOON_COLOR = (1.0, 0.0, 15.0 / 255.0)  # Official ABB Red (#FF000F)
 DIM_COLOR = NORMAL_BALLOON_COLOR
 
 
-def _balloon_radius(it: DetectionItem) -> float:
+def _balloon_radius(it: DetectionItem, balloon_scale: float = 1.0) -> float:
     label = it.balloon_no or ""
     r = BALLOON_RADIUS
     if len(label) == 3:
@@ -23,7 +23,8 @@ def _balloon_radius(it: DetectionItem) -> float:
         r += 2.2
     if it.is_critical:
         r *= 1.32
-    return r
+    sc = max(0.5, min(2.0, float(balloon_scale or 1.0)))
+    return r * sc
 
 
 def _boxes_overlap(a: BBox, b: BBox, pad: float = 1.5) -> bool:
@@ -136,6 +137,7 @@ def compute_balloon_positions(
     geom_contexts: Optional[Dict[int, PageGeometryContext]] = None,
     all_spans: Optional[List[TextSpan]] = None,
     force_auto: bool = False,
+    balloon_scale: float = 1.0,
 ) -> int:
     """Compute minimum-interference circular balloon centers using text, geometry, frame, balloon, and leader-crossing costs."""
     overlap_count = 0
@@ -161,7 +163,7 @@ def compute_balloon_positions(
         if not force_auto:
             for it in items:
                 if it.balloon_no and it.balloon_pos and len(it.balloon_pos) == 2:
-                    r = _balloon_radius(it)
+                    r = _balloon_radius(it, balloon_scale)
                     cx, cy = it.balloon_pos
                     placed_balloon_boxes.append(_balloon_bbox(cx, cy, r))
                     lseg = _leader_segment(cx, cy, r, it.bbox)
@@ -172,7 +174,7 @@ def compute_balloon_positions(
             if not it.balloon_no:
                 it.balloon_pos = None
                 continue
-            r = _balloon_radius(it)
+            r = _balloon_radius(it, balloon_scale)
 
             if not force_auto and it.balloon_pos and len(it.balloon_pos) == 2:
                 continue
@@ -242,6 +244,7 @@ def check_balloon_collisions(
     detections: List[DetectionItem],
     page_sizes: dict[int, Tuple[float, float]],
     geom_contexts: Optional[Dict[int, PageGeometryContext]] = None,
+    balloon_scale: float = 1.0,
 ) -> Dict[str, List[str]]:
     """Evaluate balloon-to-balloon, balloon-to-text, and balloon-to-geometry collisions for UI warnings."""
     warnings_by_id: Dict[str, List[str]] = {}
@@ -257,7 +260,7 @@ def check_balloon_collisions(
 
         for i, it in enumerate(items):
             cx, cy = it.balloon_pos[0], it.balloon_pos[1]
-            r = _balloon_radius(it)
+            r = _balloon_radius(it, balloon_scale)
             b = _balloon_bbox(cx, cy, r)
             w: List[str] = []
 
@@ -266,7 +269,7 @@ def check_balloon_collisions(
             for j, other in enumerate(items):
                 if i == j:
                     continue
-                orad = _balloon_radius(other)
+                orad = _balloon_radius(other, balloon_scale)
                 ob = _balloon_bbox(other.balloon_pos[0], other.balloon_pos[1], orad)
                 if _boxes_overlap(b, ob, pad=0.8):
                     w.append(f"Overlaps balloon #{other.balloon_no}")
@@ -286,8 +289,10 @@ def render_balloons_onto_pdf(
     input_pdf_path: str,
     output_pdf_path: str,
     detections: List[DetectionItem],
+    balloon_scale: float = 1.0,
 ) -> None:
-    """Overlay vector balloons (Orange circles for normal, Red rhombuses for critical capsule dimensions) & 90-deg labels."""
+    """Overlay vector balloons (Dark Indigo circles for normal, Red rhombuses for critical capsule dimensions) & 90-deg labels."""
+    sc = max(0.5, min(2.0, float(balloon_scale or 1.0)))
     helv_font = fitz.Font("helv")
     doc = fitz.open(input_pdf_path)
     try:
@@ -306,19 +311,19 @@ def render_balloons_onto_pdf(
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
-                r = _balloon_radius(it)
+                r = _balloon_radius(it, sc)
                 col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
                 lseg = _leader_segment(cx, cy, r, it.bbox)
                 if lseg is not None:
                     shape.draw_line(fitz.Point(lseg[0], lseg[1]), fitz.Point(lseg[2], lseg[3]))
-                    shape.finish(color=col, width=0.75)
+                    shape.finish(color=col, width=0.75 * max(0.85, sc))
 
-            # 2. Draw circular (normal/orange) or rhombus (critical/red) balloons
+            # 2. Draw circular (normal/indigo) or rhombus (critical/red) balloons
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
-                r = _balloon_radius(it)
+                r = _balloon_radius(it, sc)
                 col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
                 if it.is_critical:
                     pts = [
@@ -329,10 +334,10 @@ def render_balloons_onto_pdf(
                         fitz.Point(cx, cy - r),
                     ]
                     shape.draw_polyline(pts)
-                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.25, closePath=True)
+                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.25 * max(0.85, sc), closePath=True)
                 else:
                     shape.draw_circle(fitz.Point(cx, cy), r)
-                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.15)
+                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.15 * max(0.85, sc))
 
             shape.commit(overlay=True)
 
@@ -343,10 +348,10 @@ def render_balloons_onto_pdf(
                     continue
                 cx, cy = it.balloon_pos
                 label = it.balloon_no or "?"
-                r = _balloon_radius(it)
+                r = _balloon_radius(it, sc)
                 inner_r = (r / 1.32) if it.is_critical else r
                 col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
-                base_fs = 7.0 if len(label) <= 2 else (5.8 if len(label) == 3 else 5.0)
+                base_fs = (7.0 if len(label) <= 2 else (5.8 if len(label) == 3 else 5.0)) * sc
                 max_w = inner_r * 1.50
                 tw = helv_font.text_length(label, fontsize=base_fs)
                 font_size = base_fs * (max_w / tw) if tw > max_w else base_fs

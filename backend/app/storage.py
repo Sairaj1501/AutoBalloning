@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 from typing import List, Optional
 
 from .models import JobRecord
@@ -55,3 +56,21 @@ def list_jobs() -> List[JobRecord]:
             continue
     jobs.sort(key=lambda j: j.created_at, reverse=True)
     return jobs
+
+
+def delete_job(job_id: str) -> bool:
+    """Remove persisted job JSON metadata, uploaded source PDF directory, and generated outputs directory."""
+    ensure_storage_dirs()
+    job_file = JOBS_DIR / f"{job_id}.json"
+    upload_dir = UPLOADS_DIR / job_id
+    output_dir = OUTPUTS_DIR / job_id
+    existed = job_file.exists() or upload_dir.exists() or output_dir.exists()
+    if not existed:
+        return False
+    if job_file.exists():
+        job_file.unlink()
+    if upload_dir.exists():
+        shutil.rmtree(upload_dir, ignore_errors=True)
+    if output_dir.exists():
+        shutil.rmtree(output_dir, ignore_errors=True)
+    return True

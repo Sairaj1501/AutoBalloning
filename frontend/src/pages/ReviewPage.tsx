@@ -22,8 +22,26 @@ import {
   getSourcePdfUrl,
   renumberJob,
   resetBalloons,
+  updateBalloonSize,
   updateDetection,
 } from "../api";
+
+const ANGLE_CHECKING_OPTIONS = ["Angle Protractor", "CMM", "Profile Projector"];
+
+function isAngleDet(det: DetectionItem): boolean {
+  const sub = (det.subtype || "").toLowerCase();
+  const unit = (det.unit || "").toLowerCase();
+  const param = (det.parameter || "").toLowerCase();
+  const spec = det.specification || det.nominal || "";
+  return (
+    sub === "angular" ||
+    sub === "compound" ||
+    unit === "deg" ||
+    unit === "degree" ||
+    param.includes("angular") ||
+    spec.includes("°")
+  );
+}
 
 interface ReviewPageProps {
   job: JobRecord;
@@ -278,6 +296,49 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
               <ZoomIn size={14} />
             </button>
 
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid var(--border)", borderRadius: 4, padding: "2px 6px", background: "var(--bg-subtle)" }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>Balloon Size:</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Decrease balloon size"
+                disabled={busy || (job.balloon_scale ?? 1.0) <= 0.6}
+                onClick={async () => {
+                  const next = Math.max(0.5, +((job.balloon_scale ?? 1.0) - 0.1).toFixed(2));
+                  setBusy(true);
+                  try {
+                    const updated = await updateBalloonSize(job.job_id, next);
+                    onJobUpdated(updated);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                -
+              </button>
+              <span style={{ fontSize: 12, minWidth: 36, textAlign: "center" }}>
+                {Math.round((job.balloon_scale ?? 1.0) * 100)}%
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Increase balloon size"
+                disabled={busy || (job.balloon_scale ?? 1.0) >= 2.0}
+                onClick={async () => {
+                  const next = Math.min(2.0, +((job.balloon_scale ?? 1.0) + 0.1).toFixed(2));
+                  setBusy(true);
+                  try {
+                    const updated = await updateBalloonSize(job.job_id, next);
+                    onJobUpdated(updated);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                +
+              </button>
+            </div>
+
             <button
               className={`btn btn-sm ${manualDragMode && !addMode ? "btn-dark" : ""}`}
               title="Toggle manual balloon dragging"
@@ -425,6 +486,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
             dragEnabled={manualDragMode}
             onMoveBalloon={handleMoveBalloon}
             scale={scale}
+            balloonScale={job.balloon_scale ?? 1.0}
             showBalloons={true}
           />
         </div>
@@ -524,7 +586,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             onChange={(e) => setEditDraft({ ...editDraft, balloon_no: e.target.value })}
                           />
                         ) : (
-                          <strong style={{ color: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)" }}>
+                          <strong style={{ color: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)" }}>
                             {det.is_critical ? `◆ ${det.balloon_no || "?"}` : det.balloon_no || "?"}
                           </strong>
                         )}
@@ -577,13 +639,35 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                       </td>
                       <td>
                         {isEditing ? (
-                          <input
-                            className="input-inline"
-                            value={editDraft.checking_method ?? det.checking_method}
-                            onChange={(e) =>
-                              setEditDraft({ ...editDraft, checking_method: e.target.value })
-                            }
-                          />
+                          isAngleDet(det) ? (
+                            <select
+                              className="input-inline"
+                              value={
+                                ANGLE_CHECKING_OPTIONS.includes(
+                                  editDraft.checking_method ?? det.checking_method
+                                )
+                                  ? (editDraft.checking_method ?? det.checking_method)
+                                  : "Angle Protractor"
+                              }
+                              onChange={(e) =>
+                                setEditDraft({ ...editDraft, checking_method: e.target.value })
+                              }
+                            >
+                              {ANGLE_CHECKING_OPTIONS.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              className="input-inline"
+                              value={editDraft.checking_method ?? det.checking_method}
+                              onChange={(e) =>
+                                setEditDraft({ ...editDraft, checking_method: e.target.value })
+                              }
+                            />
+                          )
                         ) : (
                           <span style={{ fontSize: 12 }}>{det.checking_method}</span>
                         )}
@@ -607,11 +691,11 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             style={{
                               padding: "1px 6px",
                               fontSize: 11,
-                              borderColor: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)",
-                              color: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)",
-                              background: det.is_critical ? "var(--abb-red-tint)" : "#fff7ed",
+                              borderColor: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)",
+                              color: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)",
+                              background: det.is_critical ? "var(--abb-red-tint)" : "#eef2ff",
                             }}
-                            title="Toggle Critical (Red Rhombus) vs Normal (Orange Circle)"
+                            title="Toggle Critical (Red Rhombus) vs Normal (Dark Indigo Circle)"
                             disabled={busy}
                             onClick={async (e) => {
                               e.stopPropagation();

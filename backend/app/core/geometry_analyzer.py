@@ -210,9 +210,9 @@ class PageGeometryContext:
         b_area = max(1.0, bbox.width * bbox.height)
         for cb in self.capsule_boxes:
             # Capsule must be a dimension-sized frame, not a large part contour
-            if min(cb.width, cb.height) > 38.0 or max(cb.width, cb.height) > 135.0:
+            if min(cb.width, cb.height) > 42.0 or max(cb.width, cb.height) > 165.0:
                 continue
-            if cb.width > bbox.width + 42.0 or cb.height > bbox.height + 42.0:
+            if cb.width > bbox.width + 95.0 or cb.height > bbox.height + 95.0:
                 continue
             # Full containment (with small padding) or >= 45% overlap around span center
             ix0, iy0 = max(cb.x0, bbox.x0), max(cb.y0, bbox.y0)
@@ -277,12 +277,12 @@ def _detect_frames_via_opencv(page: fitz.Page, pw: float, ph: float) -> List[BBo
 
 def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
     """Detect closed capsule/stadium outlines (critical inspection dimension frames) via inner hole contours."""
-    dpi = 180
+    dpi = 220
     scale = dpi / 72.0
     pix = page.get_pixmap(dpi=dpi, alpha=False)
     img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if pix.n >= 3 else img
-    _, bw = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
+    _, bw = cv2.threshold(gray, 212, 255, cv2.THRESH_BINARY_INV)
     contours, hierarchy = cv2.findContours(bw, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is None:
         return []
@@ -294,7 +294,7 @@ def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
             continue
         x, y, w, h = cv2.boundingRect(c)
         pw_pt, ph_pt = w / scale, h / scale
-        if not (7.0 <= min(pw_pt, ph_pt) <= 38.0 and 11.0 <= max(pw_pt, ph_pt) <= 135.0):
+        if not (7.0 <= min(pw_pt, ph_pt) <= 42.0 and 11.0 <= max(pw_pt, ph_pt) <= 165.0):
             continue
         if len(c) < 6:
             continue
@@ -314,7 +314,7 @@ def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
             continue
 
         extent = hull_area / max(1.0, rw_px * rh_px)
-        if not (0.68 <= extent <= 0.955):
+        if not (0.68 <= extent <= 0.985):
             continue
 
         # Check all 4 corners of the minimum-area bounding box: capsules curve inward away from all 4 corners
@@ -324,7 +324,7 @@ def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
             float(np.min(np.linalg.norm(c_pts - corner, axis=1))) / short_px
             for corner in box_pts
         )
-        if min_corner_ratio < 0.085:
+        if min_corner_ratio < 0.055:
             continue
 
         capsules.append(
@@ -386,8 +386,8 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
                 # 3b. Single-path capsule / stadium critical-dimension frame (hollow curved loop)
                 elif (
                     d.get("fill") is None
-                    and 7.0 <= min(rw, rh) <= 38.0
-                    and 11.0 <= max(rw, rh) <= 135.0
+                    and 7.0 <= min(rw, rh) <= 42.0
+                    and 11.0 <= max(rw, rh) <= 165.0
                     and (max(rw, rh) / max(1.0, min(rw, rh))) >= 1.20
                     and (any(it[0] in ("c", "qu") for it in items) or len(items) >= 8)
                 ):

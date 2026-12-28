@@ -7,9 +7,19 @@ import {
   applyIso2768Standard,
   approveJob,
   getExportPdfUrl,
+  updateBalloonSize,
   updateReportMetadata,
   updateReportRows,
 } from "../api";
+
+const ANGLE_CHECKING_OPTIONS = ["Angle Protractor", "CMM", "Profile Projector"];
+
+function isAngleReportRow(r: ReportRow): boolean {
+  const u = (r.unit || "").toLowerCase();
+  const p = (r.parameter || "").toLowerCase();
+  const s = r.specification || "";
+  return u === "degree" || u === "deg" || p.includes("angular") || s.includes("°");
+}
 
 interface FinalPreviewPageProps {
   job: JobRecord;
@@ -61,7 +71,6 @@ function computeLiveMinMax(spec: string, tol: string): { min: string; max: strin
   const nom = Number(mNom[1].replace(",", "."));
   if (!Number.isFinite(nom)) return { min: "", max: "" };
 
-  const unit = s.includes("°") || t.includes("°") ? "°" : " mm";
   const tClean = t
     .replace(/\(?\b(?:DIN\s*)?ISO\s*2768[^)]*\)?/gi, "")
     .replace(/\bmm\b/gi, "")
@@ -70,7 +79,7 @@ function computeLiveMinMax(spec: string, tol: string): { min: string; max: strin
 
   const fmt = (n: number) => {
     const r = Math.round(n * 10000) / 10000;
-    return `${Number.isInteger(r) ? r.toString() : r.toString()}${unit}`;
+    return Number.isInteger(r) ? r.toString() : r.toString();
   };
 
   if (tClean.startsWith("±") || tClean.startsWith("+/-") || tClean.startsWith("-/+")) {
@@ -93,6 +102,70 @@ function computeLiveMinMax(spec: string, tol: string): { min: string; max: strin
     }
   }
   return { min: "", max: "" };
+}
+
+const ACTUAL_DIM_FIELDS: (keyof ReportRow)[] = [
+  "actual_dim_1",
+  "actual_dim_2",
+  "actual_dim_3",
+  "actual_dim_4",
+  "actual_dim_5",
+];
+
+function parseBoundScalar(raw: string): number | null {
+  const s = (raw || "").trim().replace(/(\d),(\d)/g, "$1.$2").replace(/[\u2212\u2013−–]/g, "-");
+  if (!s) return null;
+  const dm = s.match(/^([+-]?\d+)\s*[°º]\s*(\d+)\s*['′]$/);
+  if (dm) {
+    const d = parseInt(dm[1], 10);
+    const m = parseInt(dm[2], 10);
+    return d < 0 ? d - m / 60.0 : d + m / 60.0;
+  }
+  const nm = s.match(/([+-]?\d+(?:\.\d+)?)/);
+  return nm ? Number(nm[1]) : null;
+}
+
+function evaluateReadingAgainstRow(row: ReportRow, latestRaw: string): "OK" | "NOT OK" | null {
+  const valStr = (latestRaw || "").trim();
+  if (!valStr) return null;
+  const minStr = (row.min_limit || "").trim();
+  const maxStr = (row.max_limit || "").trim();
+  if (!minStr || !maxStr) return null;
+
+  if (minStr.toLowerCase().includes("x") && maxStr.toLowerCase().includes("x")) {
+    const loParts = minStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
+    const hiParts = maxStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
+    const vParts = valStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
+    if (
+      loParts.length >= 2 &&
+      hiParts.length >= 2 &&
+      loParts[0] !== null &&
+      loParts[1] !== null &&
+      hiParts[0] !== null &&
+      hiParts[1] !== null
+    ) {
+      if (vParts.length >= 2 && vParts[0] !== null && vParts[1] !== null) {
+        const ok =
+          vParts[0] >= loParts[0] - 1e-9 &&
+          vParts[0] <= hiParts[0] + 1e-9 &&
+          vParts[1] >= loParts[1] - 1e-9 &&
+          vParts[1] <= hiParts[1] + 1e-9;
+        return ok ? "OK" : "NOT OK";
+      }
+      if (vParts.length === 1 && vParts[0] !== null) {
+        return vParts[0] >= loParts[0] - 1e-9 && vParts[0] <= hiParts[0] + 1e-9 ? "OK" : "NOT OK";
+      }
+    }
+    return null;
+  }
+
+  const lo = parseBoundScalar(minStr);
+  const hi = parseBoundScalar(maxStr);
+  const v = parseBoundScalar(valStr);
+  if (lo === null || hi === null || v === null) return null;
+  const loB = Math.min(lo, hi);
+  const hiB = Math.max(lo, hi);
+  return v >= loB - 1e-9 && v <= hiB + 1e-9 ? "OK" : "NOT OK";
 }
 
 export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUpdated }) => {
@@ -159,13 +232,67 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     setRowDrafts((prev) =>
       prev.map((row, i) => {
         if (i !== idx) return row;
-        const nextRow = { ...row, [field]: val };
+        const nextRow: ReportRow = { ...row, [field]: val };
         if (field === "tolerance" || field === "specification") {
           const { min, max } = computeLiveMinMax(nextRow.specification, nextRow.tolerance);
           nextRow.min_limit = min;
           nextRow.max_limit = max;
         }
+        if (
+          !nextRow.not_measurable &&
+          (ACTUAL_DIM_FIELDS.includes(field) ||
+            field === "tolerance" ||
+            field === "specification" ||
+            field === "min_limit" ||
+            field === "max_limit")
+        ) {
+          let latest = "";
+          if (ACTUAL_DIM_FIELDS.includes(field) && val.trim()) {
+            latest = val.trim();
+          } else {
+            for (let k = ACTUAL_DIM_FIELDS.length - 1; k >= 0; k--) {
+              const v = String(nextRow[ACTUAL_DIM_FIELDS[k]] || "").trim();
+              if (v) {
+                latest = v;
+                break;
+              }
+            }
+          }
+          if (latest) {
+            const verdict = evaluateReadingAgainstRow(nextRow, latest);
+            if (verdict) {
+              nextRow.supplier_remark = verdict;
+            }
+          } else {
+            const curRem = (nextRow.supplier_remark || "").trim().toUpperCase();
+            if (curRem === "OK" || curRem === "NOT OK") {
+              nextRow.supplier_remark = "";
+            }
+          }
+        }
         return nextRow;
+      })
+    );
+    setRowsDirty(true);
+  };
+
+  const handleToggleNotMeasurable = (idx: number) => {
+    setRowDrafts((prev) =>
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const nextNm = !row.not_measurable;
+        const curRem = (row.supplier_remark || "").trim().toUpperCase();
+        return {
+          ...row,
+          not_measurable: nextNm,
+          actual_dim_1: nextNm ? "" : row.actual_dim_1,
+          actual_dim_2: nextNm ? "" : row.actual_dim_2,
+          actual_dim_3: nextNm ? "" : row.actual_dim_3,
+          actual_dim_4: nextNm ? "" : row.actual_dim_4,
+          actual_dim_5: nextNm ? "" : row.actual_dim_5,
+          supplier_remark:
+            nextNm && (curRem === "OK" || curRem === "NOT OK") ? "" : row.supplier_remark,
+        };
       })
     );
     setRowsDirty(true);
@@ -439,6 +566,38 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
               <button className="btn btn-sm" onClick={() => setScale((s) => Math.min(2.0, +(s + 0.15).toFixed(2)))}>
                 +
               </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid var(--border)", borderRadius: 4, padding: "2px 6px", background: "var(--bg-subtle)" }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>Balloon:</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Decrease balloon size"
+                  disabled={(job.balloon_scale ?? 1.0) <= 0.6}
+                  onClick={async () => {
+                    const next = Math.max(0.5, +((job.balloon_scale ?? 1.0) - 0.1).toFixed(2));
+                    const updated = await updateBalloonSize(job.job_id, next);
+                    onJobUpdated(updated);
+                  }}
+                >
+                  -
+                </button>
+                <span style={{ fontSize: 11, minWidth: 34, textAlign: "center" }}>
+                  {Math.round((job.balloon_scale ?? 1.0) * 100)}%
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Increase balloon size"
+                  disabled={(job.balloon_scale ?? 1.0) >= 2.0}
+                  onClick={async () => {
+                    const next = Math.min(2.0, +((job.balloon_scale ?? 1.0) + 0.1).toFixed(2));
+                    const updated = await updateBalloonSize(job.job_id, next);
+                    onJobUpdated(updated);
+                  }}
+                >
+                  +
+                </button>
+              </div>
             </div>
           </div>
 
@@ -581,8 +740,10 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                   <th rowSpan={2}>Parameter</th>
                   <th rowSpan={2}>Specification</th>
                   <th colSpan={3} style={{ textAlign: "center" }}>Tolerance</th>
+                  <th rowSpan={2}>Unit</th>
                   <th rowSpan={2}>Checking Method</th>
                   <th colSpan={5} style={{ textAlign: "center" }}>Actual Dimension</th>
+                  {editReportMode && <th rowSpan={2} style={{ textAlign: "center" }}>Merge (1–5)</th>}
                   <th rowSpan={2}>Supplier Remark</th>
                   <th rowSpan={2}>ABB Remark</th>
                 </tr>
@@ -604,7 +765,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                     style={r.is_critical ? { background: "#fff5f5" } : undefined}
                   >
                     <td style={{ textAlign: "center" }}>
-                      <strong style={{ color: r.is_critical ? "var(--abb-red)" : "var(--balloon-orange)" }}>
+                      <strong style={{ color: r.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)" }}>
                         {r.is_critical ? `◆ ${r.sr_no}` : r.sr_no}
                       </strong>
                     </td>
@@ -650,20 +811,56 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                     <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
                       {r.max_limit || "—"}
                     </td>
-                    <td>
+                    <td style={{ textAlign: "center", whiteSpace: "nowrap", fontSize: 12 }}>
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 125 }}
-                          value={r.checking_method}
-                          onChange={(e) => handleCellChange(idx, "checking_method", e.target.value)}
+                          style={{ width: 66, textAlign: "center" }}
+                          value={r.unit || ""}
+                          placeholder="—"
+                          onChange={(e) => handleCellChange(idx, "unit", e.target.value)}
                         />
+                      ) : (
+                        r.unit || "—"
+                      )}
+                    </td>
+                    <td>
+                      {editReportMode ? (
+                        isAngleReportRow(r) ? (
+                          <select
+                            className="input-inline"
+                            style={{ minWidth: 135 }}
+                            value={
+                              ANGLE_CHECKING_OPTIONS.includes(r.checking_method)
+                                ? r.checking_method
+                                : "Angle Protractor"
+                            }
+                            onChange={(e) => handleCellChange(idx, "checking_method", e.target.value)}
+                          >
+                            {ANGLE_CHECKING_OPTIONS.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className="input-inline"
+                            style={{ minWidth: 125 }}
+                            value={r.checking_method}
+                            onChange={(e) => handleCellChange(idx, "checking_method", e.target.value)}
+                          />
+                        )
                       ) : (
                         r.checking_method
                       )}
                     </td>
-                    {(["actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"] as (keyof ReportRow)[]).map(
-                      (col) => (
+                    {r.not_measurable ? (
+                      <td colSpan={5} className="nm-merged-cell">
+                        Not Measurable
+                      </td>
+                    ) : (
+                      ACTUAL_DIM_FIELDS.map((col) => (
                         <td key={col}>
                           {editReportMode ? (
                             <input
@@ -676,19 +873,50 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                             r[col]
                           )}
                         </td>
-                      )
+                      ))
+                    )}
+                    {editReportMode && (
+                      <td style={{ textAlign: "center", whiteSpace: "nowrap" }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${r.not_measurable ? "btn-dark" : ""}`}
+                          style={{ padding: "2px 7px", fontSize: 11 }}
+                          title={
+                            r.not_measurable
+                              ? "Unmerge back to Actual Dimension 1..5"
+                              : "Merge Actual Dimension 1..5 as Not Measurable"
+                          }
+                          onClick={() => handleToggleNotMeasurable(idx)}
+                        >
+                          {r.not_measurable ? "Unmerge" : "Not Measurable"}
+                        </button>
+                      </td>
                     )}
                     <td>
-                      {editReportMode ? (
-                        <input
-                          className="input-inline"
-                          style={{ minWidth: 95 }}
-                          value={r.supplier_remark}
-                          onChange={(e) => handleCellChange(idx, "supplier_remark", e.target.value)}
-                        />
-                      ) : (
-                        r.supplier_remark
-                      )}
+                      {(() => {
+                        const remUp = (r.supplier_remark || "").trim().toUpperCase();
+                        const remCls =
+                          remUp === "OK" ? "remark-ok" : remUp === "NOT OK" ? "remark-not-ok" : "";
+                        return editReportMode ? (
+                          <input
+                            className={`input-inline ${remCls}`}
+                            style={{ minWidth: 95 }}
+                            value={r.supplier_remark}
+                            onChange={(e) => handleCellChange(idx, "supplier_remark", e.target.value)}
+                          />
+                        ) : (
+                          <span
+                            className={remCls}
+                            style={
+                              remCls
+                                ? { display: "inline-block", padding: "2px 8px", borderRadius: 4 }
+                                : undefined
+                            }
+                          >
+                            {r.supplier_remark}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td>
                       {editReportMode ? (

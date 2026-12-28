@@ -55,11 +55,138 @@ RE_MATERIAL_VALUE = re.compile(
     re.IGNORECASE,
 )
 
-# Surface code title-block values (e.g. Fe/Zn12 D/Cr-III, Fe/Zn12D/Cr-lll)
+# Surface code values (e.g. Fe/Zn12 D/Cr-III or ABB OBS 101..993 codes)
+OBS_SURFACE_CODES: Dict[str, str] = {
+    "101": "Sand blasting",
+    "102": "Sand blasting",
+    "103": "Brushing",
+    "104": "Grinding",
+    "105": "Trowal Smoothing",
+    "107": "Complete roughing",
+    "108": "Filling",
+    "110": "Glass Blasting",
+    "201": "Degreasing",
+    "202": "Washing",
+    "203": "Washing",
+    "301": "Freeze",
+    "302": "Greasing oiling (Corrosion protection)",
+    "304": "Greasing with silicone grease",
+    "305": "Greasing (Corrosion protection)",
+    "401": "Primer RAL 7035 (light grey)",
+    "402": "Red Primer",
+    "403": "RAL 9005 Black",
+    "404": "Single Component Primer",
+    "405": "DD lacquer, Black (Insulating lacquer)",
+    "417": "RAL 7035 S (light grey)",
+    "418": "RAL 7035 (light grey)",
+    "419": "RAL 3002 (Carmine red)",
+    "420": "RAL 9005 (deep black)",
+    "422": "Passivation Primer Similar to RAL 6012 (Reed green)",
+    "423": "RAL 6011 (Reseda green)",
+    "424": "RAL 1004",
+    "425": "RAL 7035 primer with subsequent top coat",
+    "426": "RAL 1018",
+    "451": "DO lacquer RAL 6016",
+    "452": "DD lacquer Colourless",
+    "454": "DD lacquer Pingmented",
+    "461": "RAL 1021 cadmiuri yellow",
+    "462": "RAL 3000 fire red",
+    "463": "RAL 4001 red lilac",
+    "464": "RAL 5015",
+    "465": "RAL 6018 yellow-green",
+    "466": "RAL 9001 cream white",
+    "467": "RAL 9005 deep black",
+    "468": "RAL 5012 light blue",
+    "470": "Acrylic lacquer. transparent",
+    "481": "Cutomized Paint work",
+    "482": "Iron mica paint similar to RAL 7033 cement",
+    "483": "Iron mica paint similar to RAL 7033 cement",
+    "484": "RAL 7033 cement grey",
+    "485": "RAL 7033 cement grey",
+    "486": "RAL 7033 cement grey",
+    "487": "RAL 7033 cement grey",
+    "501": "Hot dip galvanizing",
+    "502": "Hot dip tinning",
+    "503": "Vitreous enamelling",
+    "504": "Aluminium Spraying",
+    "505": "Copper spraying",
+    "506": "Zinc spraying",
+    "507": "Ftuidised bed sintering with polyamide",
+    "508": "FB sintering with pvc",
+    "509": "FB sintering with epoxy resin brown",
+    "510": "Spray galvanising 100-150 microns",
+    "601": "High polish galvanising and passivation",
+    "602": "High polish galvanising without passivation",
+    "603": "Silver Plating",
+    "604": "Silver Plating",
+    "605": "Copper plating",
+    "606": "Tinning",
+    "607": "High polish nikel plating",
+    "608": "Copper plating and high polish nickel plating",
+    "609": "Matt nickel plating",
+    "610": "Copper plating and matt nickel plating",
+    "611": "High polish nickel plating",
+    "612": "High polish chromium plating",
+    "613": "Matt Chromium plating",
+    "614": "Hard Chroming (gloss)",
+    "615": "Hard chroming (matt)",
+    "616": "Protective chroming",
+    "617": "Gold Plating",
+    "619": "Silver Plating",
+    "620": "Copper plating and silver plating",
+    "621": "Copper plating and silver plating",
+    "622": "Copper plating and silver plating",
+    "623": "Copper plating and silver plating",
+    "624": "Copper plating and silver plating",
+    "626": "Gold plating",
+    "631": "High polish galavanized and yellow chromatising",
+    "638": "Copper plating and nikel plating without Chroming",
+    "701": "Phosphating",
+    "702": "Pickling",
+    "703": "Electrolytic oxidation",
+    "704": "Bondorising and Oiling",
+    "705": "pre pickling, firing and passivation",
+    "706": "Lubricating varnish",
+    "707": "Lubricating varnish",
+    "708": "Chemical Nickel",
+    "709": "Lubricating varnish coating",
+    "801": "Brush application of conductive varnish",
+    "802": "Brush application of hetro varnish 105",
+    "803": "Internal Paintwork grey",
+    "804": "Brush application of conductive silver",
+    "943": "DD lacquer",
+    "961": "Silver Plating",
+    "976": "Anneling of Steel parts",
+    "990": "Combined Process for steel",
+    "991": "Combined Process for copper",
+    "992": "Combined Process for bellows",
+    "993": "Combined Process for ceramics",
+}
+
+RE_OBS_CODE = re.compile(r"\b[O0][B8]S\s*[-:]?\s*(\d{3})\b", re.IGNORECASE)
+
 RE_SURFACE_CODE_VALUE = re.compile(
-    r"^(?:Fe\s*/+\s*Zn\s*\d+\s*(?:D\s*/?\s*Cr[-\s]?[Il1]{2,3}|Dicr[-\s]?[Il1]{2,3}|Cn\s*/?\s*T\d+)?)$",
+    r"^(?:Fe\s*/+\s*Zn\s*\d+\s*(?:D\s*/?\s*Cr[-\s]?[Il1]{2,3}|Dicr[-\s]?[Il1]{2,3}|Cn\s*/?\s*T\d+)?|"
+    r"[O0][B8]S\s*[-:]?\s*\d{3}(?:\s*[/,]\s*[O0][B8]S\s*[-:]?\s*\d{3})*)$",
     re.IGNORECASE,
 )
+
+
+def resolve_obs_surface_code(raw_val: str) -> str:
+    """Resolve ABB OBS surface code(s) (e.g. 'OBS 601') using the official OBS description mapping."""
+    s = " ".join((raw_val or "").split())
+    if not s:
+        return s
+    # Avoid double-expanding if already formatted as 'OBS XXX - <description>'
+    if re.search(r"\bOBS\s+\d{3}\s*-\s*\S+", s, re.IGNORECASE):
+        return s
+
+    def _repl(m: re.Match) -> str:
+        code = m.group(1)
+        desc = OBS_SURFACE_CODES.get(code)
+        return f"OBS {code} - {desc}" if desc else f"OBS {code}"
+
+    return RE_OBS_CODE.sub(_repl, s)
 
 # Surface treatment / coating patterns (on drawing canvas notes)
 RE_SURFACE_TREATMENT = re.compile(
@@ -116,7 +243,7 @@ def checking_method_for_tolerance(tolerance: Optional[str]) -> Optional[str]:
         return None
     if tol_val < 0.1:
         return "Micrometer"
-    if tol_val <= 1.0:
+    if tol_val < 1.0:
         return "Vernier / Height Gauge"
     return "Measuring Tape"
 
@@ -142,9 +269,11 @@ def default_checking_method(
     if det_type == DetectionType.GDT or sub == "gdt":
         return "CMM / Surface Plate & Dial Gauge"
     if sub in ("angular", "compound"):
-        return "Bevel Protractor / CMM"
+        return "Angle Protractor"
     if sub in ("thread",):
         return "Thread Plug / Ring Gauge"
+    if sub in ("radius",):
+        return "Radius Gauge"
 
     tol_method = checking_method_for_tolerance(tolerance)
     if tol_method:
@@ -152,8 +281,6 @@ def default_checking_method(
 
     if sub in ("diameter",):
         return "Pin Gauge / Vernier Caliper"
-    if sub in ("radius",):
-        return "Radius Gauge / Optical Profile"
     return "Vernier Caliper / Micrometer"
 
 
@@ -355,6 +482,17 @@ def detect_engineering_notes_and_specs(
                 for j, other in enumerate(page_spans):
                     if other is adj:
                         used_indices.add(j)
+                # Handle split OCR tokens like 'OBS' + '601' inside the same title-block cell
+                if re.match(r"^[O0][B8]S$", sc_val, re.IGNORECASE):
+                    for j, other in enumerate(page_spans):
+                        ot = " ".join(other.text.split())
+                        if other is not adj and re.match(r"^\d{3}$", ot):
+                            if abs(other.bbox.cx - adj.bbox.cx) < 30.0 and abs(other.bbox.cy - adj.bbox.cy) < 30.0:
+                                sc_val = f"OBS {ot}"
+                                consumed.add(span_key(other))
+                                used_indices.add(j)
+                                break
+                sc_val = resolve_obs_surface_code(sc_val)
                 if not surface_code_found:
                     surface_code_found = True
                     meta_updates["surface_code"] = sc_val
@@ -401,21 +539,25 @@ def detect_engineering_notes_and_specs(
                     )
             break
 
-    # Fallback: match explicit Surface code value token if label text missed by OCR
+    # Fallback: match explicit Surface code value token (Fe/Zn... or OBS XXX) if label text missed by OCR
     if not surface_code_found:
         for idx, sp in enumerate(page_spans):
             if idx in used_indices:
                 continue
             t = " ".join(sp.text.split())
-            if RE_SURFACE_CODE_VALUE.match(t) and "9adh" not in t.lower() and "19598" not in t.lower():
-                if ctx.title_block_bounds and (
-                    ctx.title_block_bounds.x0 - 8 <= sp.bbox.cx <= ctx.title_block_bounds.x1 + 8
-                    and ctx.title_block_bounds.y0 - 8 <= sp.bbox.cy <= ctx.title_block_bounds.y1 + 8
-                ):
+            in_tb = (
+                ctx.title_block_bounds
+                and (ctx.title_block_bounds.x0 - 8 <= sp.bbox.cx <= ctx.title_block_bounds.x1 + 8)
+                and (ctx.title_block_bounds.y0 - 8 <= sp.bbox.cy <= ctx.title_block_bounds.y1 + 8)
+            )
+            has_obs = bool(RE_OBS_CODE.search(t))
+            if (has_obs or (RE_SURFACE_CODE_VALUE.match(t) and in_tb)) and "9adh" not in t.lower() and "19598" not in t.lower():
+                if not surface_code_found:
+                    resolved_t = resolve_obs_surface_code(t)
                     surface_code_found = True
                     used_indices.add(idx)
                     consumed.add(span_key(sp))
-                    meta_updates["surface_code"] = t
+                    meta_updates["surface_code"] = resolved_t
                     det_id = str(uuid.uuid4())[:8]
                     item = DetectionItem(
                         id=det_id,
@@ -423,11 +565,11 @@ def detect_engineering_notes_and_specs(
                         subtype="surface_code",
                         category="Surface Code",
                         parameter="Surface Code",
-                        specification=t,
+                        specification=resolved_t,
                         checking_method=default_checking_method("surface_code", DetectionType.SURFACE_CODE),
                         page_number=ctx.page_number,
                         raw_text=t,
-                        nominal=t,
+                        nominal=resolved_t,
                         tolerance="",
                         min_limit="",
                         max_limit="",
@@ -447,14 +589,14 @@ def detect_engineering_notes_and_specs(
                             id=det_id,
                             page_number=ctx.page_number,
                             raw_text=t,
-                            normalized_value=t,
+                            normalized_value=resolved_t,
                             bbox=sp.bbox,
                             angle=sp.angle,
                             source=sp.source,
                             classification="Surface Code",
                             outcome="accepted",
                             confidence=0.90,
-                            reason=f"Accepted surface code specification: {t}",
+                            reason=f"Accepted surface code specification: {resolved_t}",
                         )
                     )
                     break
@@ -623,11 +765,14 @@ def detect_engineering_notes_and_specs(
                     res, _ = engine(img)
                     for item in (res or []):
                         t_raw = str(item[1]).strip()
-                        if not surface_code_found and RE_SURFACE_CODE_VALUE.match(t_raw.replace(" ", "")) or (
-                            not surface_code_found and RE_SURFACE_CODE_VALUE.match(t_raw)
+                        if not surface_code_found and (
+                            RE_SURFACE_CODE_VALUE.match(t_raw.replace(" ", ""))
+                            or RE_SURFACE_CODE_VALUE.match(t_raw)
+                            or RE_OBS_CODE.search(t_raw)
                         ):
                             sc_val = re.sub(r"Cr[-\s]?[Il1]{2,3}", "Cr-III", t_raw, flags=re.IGNORECASE)
                             sc_val = re.sub(r"Fe/Zn(\d+)([A-Z])", r"Fe/Zn\1 \2", sc_val)
+                            sc_val = resolve_obs_surface_code(sc_val)
                             surface_code_found = True
                             meta_updates["surface_code"] = sc_val
                             sc_box = surface_code_label_box or BBox(

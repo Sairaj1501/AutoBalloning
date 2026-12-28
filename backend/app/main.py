@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import mimetypes
 import uuid
 from pathlib import Path
@@ -14,10 +15,15 @@ mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 
 from .core.dimension_detector import compute_min_max_limits
-from .core.engineering_notes_detector import default_checking_method
+from .core.engineering_notes_detector import default_checking_method, resolve_obs_surface_code
 from .core.exporter import build_combined_pdf, export_pdfs
 from .core.iso2768 import lookup_iso2768_t2_tolerance, lookup_iso2768_tolerance, parse_iso2768_designation
 from .core.pipeline import init_stages, rebuild_outputs_after_edit, run_processing_pipeline
+from .core.report_generator import (
+    evaluate_supplier_remark_for_row,
+    infer_report_unit,
+    strip_unit_for_report,
+)
 from .models import (
     CandidateAuditRecord,
     DetectionCreateRequest,
@@ -29,7 +35,7 @@ from .models import (
     ReportMetadata,
     ReportRow,
 )
-from .storage import ensure_storage_dirs, get_output_dir, get_upload_path, list_jobs, load_job, save_job
+from .storage import delete_job, ensure_storage_dirs, get_output_dir, get_upload_path, list_jobs, load_job, save_job
 
 app = FastAPI(
     title="ABB Automated Engineering Drawing Ballooning & Inspection Report API",
@@ -66,6 +72,13 @@ def get_job(job_id: str) -> JobRecord:
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@app.delete("/api/jobs/{job_id}")
+def remove_job(job_id: str) -> dict:
+    if not delete_job(job_id):
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"deleted": job_id}
 
 
 @app.post("/api/upload", response_model=JobRecord)
@@ -327,6 +340,19 @@ def auto_rearrange_balloons(job_id: str) -> JobRecord:
     return rebuild_outputs_after_edit(job, str(upload_path), renumber=False, force_auto=True)
 
 
+@app.patch("/api/jobs/{job_id}/balloon-size", response_model=JobRecord)
+def update_balloon_size(job_id: str, payload: dict) -> JobRecord:
+    """Update job balloon scale factor (0.5..2.0) and regenerate vector balloon PDFs."""
+    job = load_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    raw_scale = float(payload.get("balloon_scale", 1.0))
+    job.balloon_scale = round(max(0.5, min(2.0, raw_scale)), 2)
+    upload_path = get_upload_path(job_id, job.filename)
+    return rebuild_outputs_after_edit(job, str(upload_path), renumber=False, force_auto=False)
+
+
 @app.patch("/api/jobs/{job_id}/report-metadata", response_model=JobRecord)
 def update_report_metadata(job_id: str, payload: ReportMetadata) -> JobRecord:
     job = load_job(job_id)
@@ -345,8 +371,10 @@ def update_report_metadata(job_id: str, payload: ReportMetadata) -> JobRecord:
         job.report_rows,
         drawing_metadata=job.drawing_metadata,
         report_metadata=job.report_metadata,
+        balloon_scale=job.balloon_scale,
     )
     job.outputs.update(exported)
+    job.updated_at = datetime.now().isoformat(timespec="seconds")
     save_job(job)
     return job
 
@@ -370,9 +398,31 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
             if r.parameter:
                 target.parameter = r.parameter
             if r.specification:
-                target.specification = r.specification
-                target.nominal = r.specification
+                spec_norm = (
+                    resolve_obs_surface_code(r.specification)
+                    if target.type == DetectionType.SURFACE_CODE
+                    else r.specification
+                )
+                r.specification = spec_norm
+                target.specification = spec_norm
+                target.nominal = spec_norm
             target.tolerance = r.tolerance
+            if r.unit:
+                u_norm = r.unit.strip().lower()
+                if u_norm in ("degree", "degrees", "deg"):
+                    target.unit = "deg"
+                elif u_norm == "mm":
+                    target.unit = "mm"
+            rep_unit = infer_report_unit(
+                target.type,
+                target.subtype,
+                r.specification or target.specification,
+                r.tolerance,
+                r.unit or target.unit,
+            )
+            r.unit = rep_unit
+            r.specification = strip_unit_for_report(r.specification, rep_unit)
+            r.tolerance = strip_unit_for_report(r.tolerance, rep_unit)
             if target.type == DetectionType.DIMENSION:
                 c_min, c_max = compute_min_max_limits(
                     target.specification or target.nominal,
@@ -381,13 +431,18 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
                     target.unit,
                 )
                 target.min_limit, target.max_limit = c_min, c_max
-                r.min_limit, r.max_limit = c_min, c_max
+                r.min_limit = strip_unit_for_report(c_min, rep_unit)
+                r.max_limit = strip_unit_for_report(c_max, rep_unit)
+            else:
+                r.min_limit = strip_unit_for_report(r.min_limit, rep_unit)
+                r.max_limit = strip_unit_for_report(r.max_limit, rep_unit)
             if tol_changed and chk_unchanged:
                 updated_chk = default_checking_method(target.subtype, target.type, tolerance=r.tolerance)
                 target.checking_method = updated_chk
                 r.checking_method = updated_chk
             elif r.checking_method:
                 target.checking_method = r.checking_method
+        evaluate_supplier_remark_for_row(r)
 
     upload_path = get_upload_path(job_id, job.filename)
     out_dir = get_output_dir(job_id)
@@ -400,8 +455,10 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
         job.report_rows,
         drawing_metadata=job.drawing_metadata,
         report_metadata=job.report_metadata,
+        balloon_scale=job.balloon_scale,
     )
     job.outputs.update(exported)
+    job.updated_at = datetime.now().isoformat(timespec="seconds")
     save_job(job)
     return job
 
