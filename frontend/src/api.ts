@@ -18,7 +18,7 @@ export async function deleteJob(jobId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error("Failed to delete drawing job");
+  if (!res.ok) throw new Error("Failed to delete job");
 }
 
 export async function uploadDrawingPdf(file: File): Promise<JobRecord> {

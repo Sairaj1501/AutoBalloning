@@ -271,6 +271,11 @@ td {
   border-bottom: 1px solid var(--border);
 }
 
+.report-table th,
+.report-table td {
+  padding: 7px 6px;
+}
+
 th {
   background: var(--abb-charcoal);
   color: #ffffff;

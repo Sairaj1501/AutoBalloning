@@ -61,15 +61,22 @@ const ISO2768_OPTIONS = [
   "DIN ISO 2768-mL",
 ];
 
-function computeLiveMinMax(spec: string, tol: string): { min: string; max: string } {
+function computeLiveMinMax(spec: string, tol: string, parameter?: string): { min: string; max: string } {
   const s = (spec || "").trim();
   const t = (tol || "").trim();
   if (!s || !t) return { min: "", max: "" };
-  const cleanedSpec = s.replace(/^\s*\d+\s*[x×]\s*/i, "");
-  const mNom = cleanedSpec.match(/(\d+(?:[.,]\d+)?)/);
-  if (!mNom) return { min: "", max: "" };
-  const nom = Number(mNom[1].replace(",", "."));
-  if (!Number.isFinite(nom)) return { min: "", max: "" };
+  const pLow = (parameter || "").toLowerCase();
+  if (
+    pLow.includes("material") ||
+    pLow.includes("surface") ||
+    pLow.includes("roughness") ||
+    pLow.includes("special") ||
+    pLow.includes("gd&t") ||
+    pLow.includes("thread") ||
+    pLow.includes("reference")
+  ) {
+    return { min: "", max: "" };
+  }
 
   const tClean = t
     .replace(/\(?\b(?:DIN\s*)?ISO\s*2768[^)]*\)?/gi, "")
@@ -77,31 +84,152 @@ function computeLiveMinMax(spec: string, tol: string): { min: string; max: strin
     .replace(/[°º]/g, "")
     .trim();
 
-  const fmt = (n: number) => {
-    const r = Math.round(n * 10000) / 10000;
-    return Number.isInteger(r) ? r.toString() : r.toString();
+  const applyTol = (nom: number): { min: string; max: string } => {
+    const fmt = (n: number) => {
+      const r = Math.round(n * 10000) / 10000;
+      return Number.isInteger(r) ? r.toString() : r.toString();
+    };
+    if (tClean.startsWith("±") || tClean.startsWith("+/-") || tClean.startsWith("-/+")) {
+      const v = Math.abs(Number(tClean.replace(/^(?:±|\+\/-|-\/\+)/, "").trim().replace(",", ".")));
+      if (Number.isFinite(v)) return { min: fmt(nom - v), max: fmt(nom + v) };
+    }
+    const mAsym = tClean.match(/^([+-]?\s*\d+(?:[.,]\d+)?)\s*\/\s*([+-]?\s*\d+(?:[.,]\d+)?)$/);
+    if (mAsym) {
+      const d1 = Number(mAsym[1].replace(/\s+/g, "").replace(",", "."));
+      const d2 = Number(mAsym[2].replace(/\s+/g, "").replace(",", "."));
+      if (Number.isFinite(d1) && Number.isFinite(d2)) {
+        return { min: fmt(nom + Math.min(d1, d2)), max: fmt(nom + Math.max(d1, d2)) };
+      }
+    }
+    const mSingle = tClean.match(/^([+-]\s*\d+(?:[.,]\d+)?)$/);
+    if (mSingle) {
+      const d = Number(mSingle[1].replace(/\s+/g, "").replace(",", "."));
+      if (Number.isFinite(d)) {
+        return { min: fmt(nom + Math.min(0, d)), max: fmt(nom + Math.max(0, d)) };
+      }
+    }
+    return { min: "", max: "" };
   };
 
-  if (tClean.startsWith("±") || tClean.startsWith("+/-") || tClean.startsWith("-/+")) {
-    const v = Math.abs(Number(tClean.replace(/^(?:±|\+\/-|-\/\+)/, "").trim().replace(",", ".")));
-    if (Number.isFinite(v)) return { min: fmt(nom - v), max: fmt(nom + v) };
-  }
-  const mAsym = tClean.match(/^([+-]?\s*\d+(?:[.,]\d+)?)\s*\/\s*([+-]?\s*\d+(?:[.,]\d+)?)$/);
-  if (mAsym) {
-    const d1 = Number(mAsym[1].replace(/\s+/g, "").replace(",", "."));
-    const d2 = Number(mAsym[2].replace(/\s+/g, "").replace(",", "."));
-    if (Number.isFinite(d1) && Number.isFinite(d2)) {
-      return { min: fmt(nom + Math.min(d1, d2)), max: fmt(nom + Math.max(d1, d2)) };
+  if (pLow.includes("slot") || /^slot\b/i.test(s)) {
+    const mSlot = s.match(/(\d+(?:[.,]\d+)?)\s*[x×]\s*(\d+(?:[.,]\d+)?)/i);
+    if (mSlot) {
+      const a = Number(mSlot[1].replace(",", "."));
+      const b = Number(mSlot[2].replace(",", "."));
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        const r1 = applyTol(a);
+        const r2 = applyTol(b);
+        if (r1.min && r2.min) {
+          return { min: `${r1.min} x ${r2.min}`, max: `${r1.max} x ${r2.max}` };
+        }
+      }
     }
   }
-  const mSingle = tClean.match(/^([+-]\s*\d+(?:[.,]\d+)?)$/);
-  if (mSingle) {
-    const d = Number(mSingle[1].replace(/\s+/g, "").replace(",", "."));
-    if (Number.isFinite(d)) {
-      return { min: fmt(nom + Math.min(0, d)), max: fmt(nom + Math.max(0, d)) };
+
+  const cleanedSpec = s.replace(/^\s*\d+\s*[x×]\s*/i, "");
+  const mNom = cleanedSpec.match(/(\d+(?:[.,]\d+)?)/);
+  if (!mNom) return { min: "", max: "" };
+  const nom = Number(mNom[1].replace(",", "."));
+  if (!Number.isFinite(nom)) return { min: "", max: "" };
+  return applyTol(nom);
+}
+
+function parseScalarValue(raw: string): number | null {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  const mDm = s.match(/^(-?)(\d+)\s*[°º]\s*(\d+)\s*['′]$/);
+  if (mDm) {
+    const sign = mDm[1] === "-" ? -1 : 1;
+    return sign * (Number(mDm[2]) + Number(mDm[3]) / 60);
+  }
+  const mNum = s.match(/(-?\d+(?:[.,]\d+)?)/);
+  if (!mNum) return null;
+  const v = Number(mNum[1].replace(",", "."));
+  return Number.isFinite(v) ? v : null;
+}
+
+function evaluateLiveSupplierRemark(row: ReportRow): string | null {
+  if (row.not_measurable) return "";
+  const minS = (row.min_limit || "").trim();
+  const maxS = (row.max_limit || "").trim();
+  if (!minS || !maxS) return null;
+
+  const actuals = [
+    row.actual_dim_1,
+    row.actual_dim_2,
+    row.actual_dim_3,
+    row.actual_dim_4,
+    row.actual_dim_5,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean);
+
+  if (actuals.length === 0) return "";
+
+  const mSlotMin = minS.match(/(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)/i);
+  const mSlotMax = maxS.match(/(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)/i);
+  if (mSlotMin && mSlotMax) {
+    const lo1 = Number(mSlotMin[1].replace(",", "."));
+    const lo2 = Number(mSlotMin[2].replace(",", "."));
+    const hi1 = Number(mSlotMax[1].replace(",", "."));
+    const hi2 = Number(mSlotMax[2].replace(",", "."));
+    let checked = 0;
+    for (const raw of actuals) {
+      const mVal = raw.match(/(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)/i);
+      if (mVal) {
+        checked += 1;
+        const v1 = Number(mVal[1].replace(",", "."));
+        const v2 = Number(mVal[2].replace(",", "."));
+        if (v1 < lo1 - 1e-9 || v1 > hi1 + 1e-9 || v2 < lo2 - 1e-9 || v2 > hi2 + 1e-9) {
+          return "Not Okay";
+        }
+      } else {
+        const single = parseScalarValue(raw);
+        if (single !== null) {
+          checked += 1;
+          if (single < lo1 - 1e-9 || single > hi1 + 1e-9) return "Not Okay";
+        }
+      }
+    }
+    return checked > 0 ? "Okay" : null;
+  }
+
+  let lo = parseScalarValue(minS);
+  let hi = parseScalarValue(maxS);
+  if (lo === null || hi === null) return null;
+  if (lo > hi) [lo, hi] = [hi, lo];
+
+  let checked = 0;
+  for (const raw of actuals) {
+    const val = parseScalarValue(raw);
+    if (val === null) continue;
+    checked += 1;
+    if (val < lo - 1e-9 || val > hi + 1e-9) {
+      return "Not Okay";
     }
   }
-  return { min: "", max: "" };
+  return checked > 0 ? "Okay" : null;
+}
+
+function getRemarkStyle(remark: string): React.CSSProperties {
+  const low = (remark || "").trim().toLowerCase();
+  if (low === "okay" || low === "ok") {
+    return {
+      color: "#15803d",
+      background: "#dcfce7",
+      borderColor: "#86efac",
+      fontWeight: 700,
+    };
+  }
+  if (low === "not okay" || low === "not ok") {
+    return {
+      color: "#dc2626",
+      background: "#fee2e2",
+      borderColor: "#fca5a5",
+      fontWeight: 700,
+    };
+  }
+  return {};
 }
 
 const ACTUAL_DIM_FIELDS: (keyof ReportRow)[] = [
@@ -190,12 +318,45 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     ...EMPTY_META,
     ...(job.report_metadata || {}),
   });
+  const [metaDirty, setMetaDirty] = useState(false);
   const [rowDrafts, setRowDrafts] = useState<ReportRow[]>(job.report_rows || []);
   const [rowsDirty, setRowsDirty] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  const normalizeMeta = (raw?: Partial<ReportMetadata> | null): ReportMetadata => {
+    const merged = { ...EMPTY_META, ...(raw || {}) };
+    return {
+      ...merged,
+      po_no: merged.po_no || "NA",
+      po_date: merged.po_date || "NA",
+      drg_no: merged.drg_no || "NA",
+      rev_no: merged.rev_no || "NA",
+      inv_no: merged.inv_no || "NA",
+      inv_date: merged.inv_date || "NA",
+      description: merged.description || "NA",
+      inspection_plan: merged.inspection_plan || "NA",
+    };
+  };
 
   useEffect(() => {
-    setMetaDraft({ ...EMPTY_META, ...(job.report_metadata || {}) });
-    setRowDrafts(job.report_rows || []);
+    setMetaDraft(normalizeMeta(job.report_metadata));
+    setMetaDirty(false);
+    const hydrated = (job.report_rows || []).map((row) => {
+      const next = { ...row };
+      if ((!next.min_limit || !next.max_limit) && next.specification && next.tolerance) {
+        const { min, max } = computeLiveMinMax(next.specification, next.tolerance, next.parameter);
+        if (min && max) {
+          next.min_limit = next.min_limit || min;
+          next.max_limit = next.max_limit || max;
+        }
+      }
+      const autoRem = evaluateLiveSupplierRemark(next);
+      if (autoRem !== null) {
+        next.supplier_remark = autoRem;
+      }
+      return next;
+    });
+    setRowDrafts(hydrated);
     setRowsDirty(false);
     if (job.general_tolerance_standard) {
       setIsoChoice(job.general_tolerance_standard);
@@ -212,13 +373,26 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     }
   };
 
-  const handleSaveMeta = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleMetaFieldChange = (field: keyof ReportMetadata, val: string) => {
+    setMetaDraft((prev) => ({ ...prev, [field]: val }));
+    setMetaDirty(true);
+  };
+
+  const handleSaveMeta = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setSavingMeta(true);
+    setSaveNotice(null);
     try {
       const updated = await updateReportMetadata(job.job_id, metaDraft);
+      setMetaDirty(false);
       onJobUpdated(updated);
       setShowMetaEditor(false);
+      setSaveNotice({ kind: "ok", text: "Header / Footer metadata saved to PDF & Excel." });
+    } catch (err) {
+      setSaveNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Failed to save header metadata.",
+      });
     } finally {
       setSavingMeta(false);
     }
@@ -233,10 +407,12 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
       prev.map((row, i) => {
         if (i !== idx) return row;
         const nextRow: ReportRow = { ...row, [field]: val };
-        if (field === "tolerance" || field === "specification") {
-          const { min, max } = computeLiveMinMax(nextRow.specification, nextRow.tolerance);
-          nextRow.min_limit = min;
-          nextRow.max_limit = max;
+        if (field === "tolerance" || field === "specification" || !nextRow.min_limit || !nextRow.max_limit) {
+          const { min, max } = computeLiveMinMax(nextRow.specification, nextRow.tolerance, nextRow.parameter);
+          if (field === "tolerance" || field === "specification" || (min && max)) {
+            nextRow.min_limit = min;
+            nextRow.max_limit = max;
+          }
         }
         if (
           !nextRow.not_measurable &&
@@ -246,28 +422,9 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
             field === "min_limit" ||
             field === "max_limit")
         ) {
-          let latest = "";
-          if (ACTUAL_DIM_FIELDS.includes(field) && val.trim()) {
-            latest = val.trim();
-          } else {
-            for (let k = ACTUAL_DIM_FIELDS.length - 1; k >= 0; k--) {
-              const v = String(nextRow[ACTUAL_DIM_FIELDS[k]] || "").trim();
-              if (v) {
-                latest = v;
-                break;
-              }
-            }
-          }
-          if (latest) {
-            const verdict = evaluateReadingAgainstRow(nextRow, latest);
-            if (verdict) {
-              nextRow.supplier_remark = verdict;
-            }
-          } else {
-            const curRem = (nextRow.supplier_remark || "").trim().toUpperCase();
-            if (curRem === "OK" || curRem === "NOT OK") {
-              nextRow.supplier_remark = "";
-            }
+          const autoRem = evaluateLiveSupplierRemark(nextRow);
+          if (autoRem !== null) {
+            nextRow.supplier_remark = autoRem;
           }
         }
         return nextRow;
@@ -300,10 +457,22 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
 
   const handleSaveRows = async () => {
     setSavingRows(true);
+    setSaveNotice(null);
     try {
-      const updated = await updateReportRows(job.job_id, rowDrafts);
+      let latest = job;
+      if (metaDirty) {
+        latest = await updateReportMetadata(job.job_id, metaDraft);
+        setMetaDirty(false);
+      }
+      latest = await updateReportRows(job.job_id, rowDrafts);
       setRowsDirty(false);
-      onJobUpdated(updated);
+      onJobUpdated(latest);
+      setSaveNotice({ kind: "ok", text: "Report saved & PDF / Excel regenerated." });
+    } catch (err) {
+      setSaveNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Failed to save report changes.",
+      });
     } finally {
       setSavingRows(false);
     }
@@ -684,40 +853,170 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                       <Edit3 size={13} /> {editReportMode ? "Inline Edit On" : "View Only"}
                     </button>
                     <button
+                      type="button"
                       className="btn btn-sm btn-primary"
-                      disabled={savingRows || !rowsDirty}
+                      disabled={savingRows || savingMeta}
                       onClick={handleSaveRows}
+                      title="Save table & header edits and regenerate PDF / Excel"
                     >
-                      <Save size={13} /> {savingRows ? "Saving..." : rowsDirty ? "Save Report Changes*" : "Report Saved"}
+                      <Save size={13} />{" "}
+                      {savingRows || savingMeta
+                        ? "Saving..."
+                        : rowsDirty || metaDirty
+                        ? "Save Report Changes*"
+                        : "Save Report"}
                     </button>
                   </>
                 )}
               </div>
             </div>
+            {saveNotice && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: "6px 10px",
+                  borderRadius: 4,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  background: saveNotice.kind === "ok" ? "#dcfce7" : "#fee2e2",
+                  color: saveNotice.kind === "ok" ? "#15803d" : "#dc2626",
+                  border: `1px solid ${saveNotice.kind === "ok" ? "#86efac" : "#fca5a5"}`,
+                }}
+              >
+                {saveNotice.text}
+              </div>
+            )}
           </div>
 
           <div className="report-meta-grid">
             <div>
               <div className="report-meta-label">Supplier Name</div>
-              <div className="report-meta-val">{metaDraft.supplier_name || "—"}</div>
+              {editReportMode ? (
+                <input
+                  className="input-inline"
+                  style={{ width: "100%", marginTop: 2 }}
+                  placeholder="Enter supplier name..."
+                  value={metaDraft.supplier_name}
+                  onChange={(e) => handleMetaFieldChange("supplier_name", e.target.value)}
+                />
+              ) : (
+                <div className="report-meta-val">{metaDraft.supplier_name || "NA"}</div>
+              )}
             </div>
             <div>
               <div className="report-meta-label">P.O. No. / Dt</div>
-              <div className="report-meta-val">{metaDraft.po_no || "—"}</div>
+              {editReportMode ? (
+                <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+                  <input
+                    className="input-inline"
+                    style={{ width: "60%" }}
+                    placeholder="NA"
+                    value={metaDraft.po_no}
+                    onChange={(e) => handleMetaFieldChange("po_no", e.target.value)}
+                  />
+                  <input
+                    className="input-inline"
+                    style={{ width: "40%" }}
+                    placeholder="NA"
+                    value={metaDraft.po_date}
+                    onChange={(e) => handleMetaFieldChange("po_date", e.target.value)}
+                  />
+                </div>
+              ) : (
+                <div className="report-meta-val">
+                  {metaDraft.po_no || "NA"}{metaDraft.po_date && metaDraft.po_date !== "NA" ? ` (${metaDraft.po_date})` : ""}
+                </div>
+              )}
             </div>
             <div>
               <div className="report-meta-label">Drg. No. / REV. NO.</div>
-              <div className="report-meta-val">
-                {metaDraft.drg_no || "—"} {metaDraft.rev_no ? `(${metaDraft.rev_no})` : ""}
-              </div>
+              {editReportMode ? (
+                <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+                  <input
+                    className="input-inline"
+                    style={{ width: "68%" }}
+                    placeholder="NA"
+                    value={metaDraft.drg_no}
+                    onChange={(e) => handleMetaFieldChange("drg_no", e.target.value)}
+                  />
+                  <input
+                    className="input-inline"
+                    style={{ width: "32%" }}
+                    placeholder="NA"
+                    value={metaDraft.rev_no}
+                    onChange={(e) => handleMetaFieldChange("rev_no", e.target.value)}
+                  />
+                </div>
+              ) : (
+                <div className="report-meta-val">
+                  {metaDraft.drg_no || "NA"} ({metaDraft.rev_no || "NA"})
+                </div>
+              )}
             </div>
             <div>
               <div className="report-meta-label">Inv. No. / Dt</div>
-              <div className="report-meta-val">{metaDraft.inv_no || "—"}</div>
+              {editReportMode ? (
+                <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+                  <input
+                    className="input-inline"
+                    style={{ width: "60%" }}
+                    placeholder="NA"
+                    value={metaDraft.inv_no}
+                    onChange={(e) => handleMetaFieldChange("inv_no", e.target.value)}
+                  />
+                  <input
+                    className="input-inline"
+                    style={{ width: "40%" }}
+                    placeholder="NA"
+                    value={metaDraft.inv_date}
+                    onChange={(e) => handleMetaFieldChange("inv_date", e.target.value)}
+                  />
+                </div>
+              ) : (
+                <div className="report-meta-val">
+                  {metaDraft.inv_no || "NA"}{metaDraft.inv_date && metaDraft.inv_date !== "NA" ? ` (${metaDraft.inv_date})` : ""}
+                </div>
+              )}
             </div>
-            <div style={{ gridColumn: "span 2" }}>
+            <div>
               <div className="report-meta-label">Description</div>
-              <div className="report-meta-val">{metaDraft.description || "—"}</div>
+              {editReportMode ? (
+                <input
+                  className="input-inline"
+                  style={{ width: "100%", marginTop: 2 }}
+                  placeholder="NA"
+                  value={metaDraft.description}
+                  onChange={(e) => handleMetaFieldChange("description", e.target.value)}
+                />
+              ) : (
+                <div className="report-meta-val">{metaDraft.description || "NA"}</div>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 6 }}>
+              <div style={{ flex: 1 }}>
+                <div className="report-meta-label">Inspection Plan</div>
+                {editReportMode ? (
+                  <input
+                    className="input-inline"
+                    style={{ width: "100%", marginTop: 2 }}
+                    placeholder="NA"
+                    value={metaDraft.inspection_plan}
+                    onChange={(e) => handleMetaFieldChange("inspection_plan", e.target.value)}
+                  />
+                ) : (
+                  <div className="report-meta-val">{metaDraft.inspection_plan || "NA"}</div>
+                )}
+              </div>
+              {metaDirty && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={savingMeta}
+                  onClick={() => handleSaveMeta()}
+                >
+                  <Save size={12} /> {savingMeta ? "Saving..." : "Save Info*"}
+                </button>
+              )}
             </div>
           </div>
 
@@ -733,7 +1032,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
             />
           ) : (
           <div className="table-wrap" style={{ maxHeight: "64vh", overflowY: "auto" }}>
-            <table>
+            <table className="report-table">
               <thead>
                 <tr>
                   <th rowSpan={2}>SR. NO.</th>
@@ -744,18 +1043,18 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                   <th rowSpan={2}>Checking Method</th>
                   <th colSpan={5} style={{ textAlign: "center" }}>Actual Dimension</th>
                   {editReportMode && <th rowSpan={2} style={{ textAlign: "center" }}>Merge (1–5)</th>}
-                  <th rowSpan={2}>Supplier Remark</th>
+                  <th rowSpan={2} style={{ textAlign: "center", width: 88 }}>Supplier Remark</th>
                   <th rowSpan={2}>ABB Remark</th>
                 </tr>
                 <tr>
                   <th style={{ textAlign: "center" }}>Tol</th>
-                  <th style={{ textAlign: "center" }}>Min</th>
-                  <th style={{ textAlign: "center" }}>Max</th>
-                  <th style={{ textAlign: "center" }}>1</th>
-                  <th style={{ textAlign: "center" }}>2</th>
-                  <th style={{ textAlign: "center" }}>3</th>
-                  <th style={{ textAlign: "center" }}>4</th>
-                  <th style={{ textAlign: "center" }}>5</th>
+                  <th style={{ textAlign: "center", width: 62 }}>Min</th>
+                  <th style={{ textAlign: "center", width: 62 }}>Max</th>
+                  <th style={{ textAlign: "center", minWidth: 82 }}>1</th>
+                  <th style={{ textAlign: "center", minWidth: 82 }}>2</th>
+                  <th style={{ textAlign: "center", minWidth: 82 }}>3</th>
+                  <th style={{ textAlign: "center", minWidth: 82 }}>4</th>
+                  <th style={{ textAlign: "center", minWidth: 82 }}>5</th>
                 </tr>
               </thead>
               <tbody>
@@ -773,7 +1072,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 115 }}
+                          style={{ minWidth: 105 }}
                           value={r.parameter}
                           onChange={(e) => handleCellChange(idx, "parameter", e.target.value)}
                         />
@@ -785,7 +1084,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 130, fontWeight: 600 }}
+                          style={{ minWidth: 115, fontWeight: 600 }}
                           value={r.specification}
                           onChange={(e) => handleCellChange(idx, "specification", e.target.value)}
                         />
@@ -797,7 +1096,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 100 }}
+                          style={{ width: 82 }}
                           value={r.tolerance}
                           onChange={(e) => handleCellChange(idx, "tolerance", e.target.value)}
                         />
@@ -805,10 +1104,10 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                         r.tolerance
                       )}
                     </td>
-                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                    <td style={{ whiteSpace: "nowrap", fontSize: 11.5, textAlign: "center", width: 62 }}>
                       {r.min_limit || "—"}
                     </td>
-                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                    <td style={{ whiteSpace: "nowrap", fontSize: 11.5, textAlign: "center", width: 62 }}>
                       {r.max_limit || "—"}
                     </td>
                     <td style={{ textAlign: "center", whiteSpace: "nowrap", fontSize: 12 }}>
@@ -865,7 +1164,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                           {editReportMode ? (
                             <input
                               className="input-inline"
-                              style={{ width: 58, textAlign: "center" }}
+                              style={{ width: 78, textAlign: "center" }}
                               value={String(r[col] || "")}
                               onChange={(e) => handleCellChange(idx, col, e.target.value)}
                             />
@@ -892,37 +1191,54 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                         </button>
                       </td>
                     )}
-                    <td>
-                      {(() => {
-                        const remUp = (r.supplier_remark || "").trim().toUpperCase();
-                        const remCls =
-                          remUp === "OK" ? "remark-ok" : remUp === "NOT OK" ? "remark-not-ok" : "";
-                        return editReportMode ? (
-                          <input
-                            className={`input-inline ${remCls}`}
-                            style={{ minWidth: 95 }}
-                            value={r.supplier_remark}
-                            onChange={(e) => handleCellChange(idx, "supplier_remark", e.target.value)}
-                          />
-                        ) : (
-                          <span
-                            className={remCls}
-                            style={
-                              remCls
-                                ? { display: "inline-block", padding: "2px 8px", borderRadius: 4 }
-                                : undefined
-                            }
-                          >
-                            {r.supplier_remark}
-                          </span>
-                        );
-                      })()}
+                    <td style={{ textAlign: "center", width: 88 }}>
+                      {r.not_measurable ? (
+                        <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>—</span>
+                      ) : r.min_limit && r.max_limit ? (
+                        <span
+                          style={{
+                            display: "inline-block",
+                            minWidth: 68,
+                            padding: "3px 6px",
+                            borderRadius: 4,
+                            fontSize: 11.5,
+                            whiteSpace: "nowrap",
+                            border: "1px solid transparent",
+                            ...(r.supplier_remark
+                              ? getRemarkStyle(r.supplier_remark)
+                              : { color: "var(--text-muted)", background: "var(--bg-subtle)", borderColor: "var(--border)" }),
+                          }}
+                          title="Automatically evaluated from Actual Dimension 1..5 vs Min/Max"
+                        >
+                          {r.supplier_remark || "Auto"}
+                        </span>
+                      ) : editReportMode ? (
+                        <input
+                          className="input-inline"
+                          style={{ width: 80, ...getRemarkStyle(r.supplier_remark) }}
+                          placeholder="Manual"
+                          title="This row has no numeric Min/Max tolerance limits; enter remark manually or add a tolerance."
+                          value={r.supplier_remark}
+                          onChange={(e) => handleCellChange(idx, "supplier_remark", e.target.value)}
+                        />
+                      ) : (
+                        <span
+                          style={{
+                            display: "inline-block",
+                            padding: r.supplier_remark ? "2px 6px" : undefined,
+                            borderRadius: 4,
+                            ...getRemarkStyle(r.supplier_remark),
+                          }}
+                        >
+                          {r.supplier_remark}
+                        </span>
+                      )}
                     </td>
                     <td>
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 95 }}
+                          style={{ width: 88 }}
                           value={r.abb_remark}
                           onChange={(e) => handleCellChange(idx, "abb_remark", e.target.value)}
                         />

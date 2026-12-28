@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 
-from .core.dimension_detector import compute_min_max_limits
+from .core.dimension_detector import compute_min_max_limits, evaluate_supplier_remark
 from .core.engineering_notes_detector import default_checking_method, resolve_obs_surface_code
 from .core.exporter import build_combined_pdf, export_pdfs
 from .core.iso2768 import lookup_iso2768_t2_tolerance, lookup_iso2768_tolerance, parse_iso2768_designation
@@ -22,6 +22,7 @@ from .core.pipeline import init_stages, rebuild_outputs_after_edit, run_processi
 from .core.report_generator import (
     evaluate_supplier_remark_for_row,
     infer_report_unit,
+    init_report_metadata_from_drawing,
     strip_unit_for_report,
 )
 from .models import (
@@ -61,9 +62,33 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+def _hydrate_job_report_rows(job: JobRecord) -> JobRecord:
+    """Backfill Min/Max limits, Unit, auto Supplier Remark, and 'NA' metadata defaults on loaded jobs."""
+    job.report_metadata = init_report_metadata_from_drawing(job.drawing_metadata, job.report_metadata)
+    det_by_id = {d.id: d for d in job.detections}
+    det_by_no = {d.balloon_no: d for d in job.detections if d.balloon_no}
+    for r in job.report_rows:
+        det = det_by_id.get(r.detection_id) if r.detection_id else det_by_no.get(r.sr_no)
+        subtype = det.subtype if det is not None else ""
+        unit = det.unit if det is not None else "mm"
+        is_dim = det is None or det.type == DetectionType.DIMENSION
+        if not r.unit and det is not None:
+            r.unit = infer_report_unit(det.type, subtype, r.specification or det.specification, r.tolerance, unit)
+        if is_dim and r.specification and r.tolerance and (not r.min_limit or not r.max_limit):
+            c_min, c_max = compute_min_max_limits(r.specification, r.tolerance, subtype, unit)
+            if c_min and c_max:
+                r.min_limit = r.min_limit or strip_unit_for_report(c_min, r.unit)
+                r.max_limit = r.max_limit or strip_unit_for_report(c_max, r.unit)
+                if det is not None:
+                    det.min_limit = det.min_limit or c_min
+                    det.max_limit = det.max_limit or c_max
+        evaluate_supplier_remark_for_row(r)
+    return job
+
+
 @app.get("/api/jobs", response_model=List[JobRecord])
 def get_jobs() -> List[JobRecord]:
-    return list_jobs()
+    return [_hydrate_job_report_rows(j) for j in list_jobs()]
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobRecord)
@@ -71,14 +96,14 @@ def get_job(job_id: str) -> JobRecord:
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    return job
+    return _hydrate_job_report_rows(job)
 
 
 @app.delete("/api/jobs/{job_id}")
 def remove_job(job_id: str) -> dict:
     if not delete_job(job_id):
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"deleted": job_id}
+    return {"status": "deleted", "deleted": job_id, "job_id": job_id}
 
 
 @app.post("/api/upload", response_model=JobRecord)
@@ -430,6 +455,7 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
                     target.subtype,
                     target.unit,
                 )
+                target.min_limit, target.max_limit = c_min, c_max
                 target.min_limit, target.max_limit = c_min, c_max
                 r.min_limit = strip_unit_for_report(c_min, rep_unit)
                 r.max_limit = strip_unit_for_report(c_max, rep_unit)

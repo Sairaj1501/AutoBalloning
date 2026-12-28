@@ -15,7 +15,7 @@ from ..models import (
 from ..storage import get_output_dir, save_job
 from .balloon_placer import check_balloon_collisions, compute_balloon_positions
 from .debug_visualizer import render_detection_debug_pdf
-from .dimension_detector import detect_dimensions_with_audit
+from .dimension_detector import detect_dimensions_with_audit, evaluate_supplier_remark
 from .engineering_notes_detector import detect_engineering_notes_and_specs
 from .exporter import export_pdfs
 from .gdt_detector import detect_tolerances_on_page
@@ -375,6 +375,19 @@ def rebuild_outputs_after_edit(
             rr.supplier_remark = old.supplier_remark
             rr.abb_remark = old.abb_remark
             rr.not_measurable = old.not_measurable
+            if not rr.not_measurable:
+                auto_rem = evaluate_supplier_remark(
+                    rr.min_limit,
+                    rr.max_limit,
+                    [rr.actual_dim_1, rr.actual_dim_2, rr.actual_dim_3, rr.actual_dim_4, rr.actual_dim_5],
+                )
+                if auto_rem is not None:
+                    rr.supplier_remark = auto_rem
+            else:
+                for k in ("actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"):
+                    setattr(rr, k, "")
+                if (rr.supplier_remark or "").strip().lower() in ("ok", "not ok", "okay", "not okay"):
+                    rr.supplier_remark = ""
     job.report_rows = rebuilt_rows
 
     out_dir = get_output_dir(job.job_id)

@@ -162,6 +162,75 @@ def compute_min_max_limits(
     return _parse_tol_limits(m_num.group(1), tol, unit_suffix=unit_suffix)
 
 
+def _parse_limit_scalar(limit_str: str) -> Optional[float]:
+    """Parse a scalar mm or degree/degree-minute limit string into a float."""
+    s = (limit_str or "").strip()
+    if not s:
+        return None
+    m_dm = re.match(r"^(-?)(\d+)\s*[°º]\s*(\d+)\s*['′]$", s)
+    if m_dm:
+        sign = -1.0 if m_dm.group(1) == "-" else 1.0
+        return sign * (int(m_dm.group(2)) + int(m_dm.group(3)) / 60.0)
+    m_num = re.search(r"(-?\d+(?:[.,]\d+)?)", s)
+    if not m_num:
+        return None
+    try:
+        return float(m_num.group(1).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def evaluate_supplier_remark(
+    min_limit: str,
+    max_limit: str,
+    actual_dims: List[str],
+) -> Optional[str]:
+    """Return 'Okay' if all entered actual dimensions lie within [min_limit, max_limit], 'Not Okay' if any is outside, '' if none entered, or None if limits absent."""
+    min_s = (min_limit or "").strip()
+    max_s = (max_limit or "").strip()
+    if not min_s or not max_s:
+        return None
+
+    non_empty = [str(v).strip() for v in actual_dims if str(v or "").strip()]
+    if not non_empty:
+        return ""
+
+    # Slot pair limits: "5.7 x 23.7 mm" .. "6.7 x 24.7 mm"
+    m_slot_min = re.search(r"(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)", min_s, re.IGNORECASE)
+    m_slot_max = re.search(r"(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)", max_s, re.IGNORECASE)
+    if m_slot_min and m_slot_max:
+        lo1, lo2 = float(m_slot_min.group(1).replace(",", ".")), float(m_slot_min.group(2).replace(",", "."))
+        hi1, hi2 = float(m_slot_max.group(1).replace(",", ".")), float(m_slot_max.group(2).replace(",", "."))
+        checked = 0
+        for raw in non_empty:
+            m_val = re.search(r"(-?\d+(?:[.,]\d+)?)\s*[x×]\s*(-?\d+(?:[.,]\d+)?)", raw, re.IGNORECASE)
+            if not m_val:
+                continue
+            checked += 1
+            v1 = float(m_val.group(1).replace(",", "."))
+            v2 = float(m_val.group(2).replace(",", "."))
+            if v1 < lo1 - 1e-9 or v1 > hi1 + 1e-9 or v2 < lo2 - 1e-9 or v2 > hi2 + 1e-9:
+                return "Not Okay"
+        return "Okay" if checked > 0 else None
+
+    lo = _parse_limit_scalar(min_s)
+    hi = _parse_limit_scalar(max_s)
+    if lo is None or hi is None:
+        return None
+    if lo > hi:
+        lo, hi = hi, lo
+
+    checked = 0
+    for raw in non_empty:
+        val = _parse_limit_scalar(raw)
+        if val is None:
+            continue
+        checked += 1
+        if val < lo - 1e-9 or val > hi + 1e-9:
+            return "Not Okay"
+    return "Okay" if checked > 0 else None
+
+
 def _numeric_signature(nominal: str) -> str:
     nums = re.findall(r"\d+(?:\.\d+)?", nominal.replace(",", "."))
     return "|".join(nums)

@@ -121,14 +121,31 @@ def init_report_metadata_from_drawing(
     drawing_meta: Dict[str, str],
     existing: Optional[ReportMetadata] = None,
 ) -> ReportMetadata:
-    """Populate only drawing-verified fields; leave unavailable Supplier/PO/Invoice/Footer fields blank."""
+    """Populate drawing-verified fields and default other unavailable header metadata fields to 'NA' (leaving supplier_name ready for entry)."""
     rm = existing.model_copy() if existing else ReportMetadata()
-    if not rm.drg_no and drawing_meta.get("drawing_number"):
+    if (not rm.drg_no or rm.drg_no == "NA") and drawing_meta.get("drawing_number"):
         rm.drg_no = drawing_meta["drawing_number"]
-    if not rm.rev_no and drawing_meta.get("revision"):
+    if (not rm.rev_no or rm.rev_no == "NA") and drawing_meta.get("revision"):
         rm.rev_no = drawing_meta["revision"]
-    if not rm.description and drawing_meta.get("part_name"):
+    if (not rm.description or rm.description == "NA") and drawing_meta.get("part_name"):
         rm.description = drawing_meta["part_name"]
+
+    if not rm.drg_no:
+        rm.drg_no = "NA"
+    if not rm.rev_no:
+        rm.rev_no = "NA"
+    if not rm.description:
+        rm.description = "NA"
+    if not rm.po_no:
+        rm.po_no = "NA"
+    if not rm.po_date:
+        rm.po_date = "NA"
+    if not rm.inv_no:
+        rm.inv_no = "NA"
+    if not rm.inv_date:
+        rm.inv_date = "NA"
+    if not rm.inspection_plan:
+        rm.inspection_plan = "NA"
     return rm
 
 
@@ -222,21 +239,21 @@ def _parse_bound_number(val_str: str) -> Optional[float]:
 
 
 def evaluate_supplier_remark_for_row(row: ReportRow) -> None:
-    """Auto-evaluate most recent actual reading (5->1) against Min/Max -> 'OK' or 'NOT OK' in Supplier Remark."""
+    """Auto-evaluate all entered actual readings (1..5) against Min/Max -> 'Okay' or 'Not Okay' in Supplier Remark."""
     if row.not_measurable:
         for k in ("actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"):
             setattr(row, k, "")
-        if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
+        if (row.supplier_remark or "").strip().lower() in ("ok", "not ok", "okay", "not okay"):
             row.supplier_remark = ""
         return
 
     readings = [
         (getattr(row, f"actual_dim_{k}", "") or "").strip()
-        for k in range(5, 0, -1)
+        for k in range(1, 6)
     ]
-    latest = next((v for v in readings if v), "")
-    if not latest:
-        if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
+    non_empty = [v for v in readings if v]
+    if not non_empty:
+        if (row.supplier_remark or "").strip().lower() in ("ok", "not ok", "okay", "not okay"):
             row.supplier_remark = ""
         return
 
@@ -249,29 +266,46 @@ def evaluate_supplier_remark_for_row(row: ReportRow) -> None:
     if "x" in min_s.lower() and "x" in max_s.lower():
         min_parts = re.split(r"\s*[x×]\s*", min_s, flags=re.IGNORECASE)
         max_parts = re.split(r"\s*[x×]\s*", max_s, flags=re.IGNORECASE)
-        val_parts = re.split(r"\s*[x×]\s*", latest, flags=re.IGNORECASE)
         lo_nums = [_parse_bound_number(p) for p in min_parts]
         hi_nums = [_parse_bound_number(p) for p in max_parts]
-        v_nums = [_parse_bound_number(p) for p in val_parts]
         if len(lo_nums) >= 2 and len(hi_nums) >= 2 and all(x is not None for x in lo_nums[:2] + hi_nums[:2]):
-            if len(v_nums) >= 2 and v_nums[0] is not None and v_nums[1] is not None:
-                in_tol = (
-                    (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
-                    and (lo_nums[1] - 1e-9) <= v_nums[1] <= (hi_nums[1] + 1e-9)
-                )
-                row.supplier_remark = "OK" if in_tol else "NOT OK"
-            elif len(v_nums) == 1 and v_nums[0] is not None:
-                in_tol = (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
-                row.supplier_remark = "OK" if in_tol else "NOT OK"
+            checked = 0
+            for val_str in non_empty:
+                val_parts = re.split(r"\s*[x×]\s*", val_str, flags=re.IGNORECASE)
+                v_nums = [_parse_bound_number(p) for p in val_parts]
+                if len(v_nums) >= 2 and v_nums[0] is not None and v_nums[1] is not None:
+                    checked += 1
+                    if not (
+                        (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
+                        and (lo_nums[1] - 1e-9) <= v_nums[1] <= (hi_nums[1] + 1e-9)
+                    ):
+                        row.supplier_remark = "Not Okay"
+                        return
+                elif len(v_nums) == 1 and v_nums[0] is not None:
+                    checked += 1
+                    if not ((lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)):
+                        row.supplier_remark = "Not Okay"
+                        return
+            if checked > 0:
+                row.supplier_remark = "Okay"
         return
 
     lo = _parse_bound_number(min_s)
     hi = _parse_bound_number(max_s)
-    val = _parse_bound_number(latest)
-    if lo is None or hi is None or val is None:
+    if lo is None or hi is None:
         return
     lo_b, hi_b = min(lo, hi), max(lo, hi)
-    row.supplier_remark = "OK" if (lo_b - 1e-9) <= val <= (hi_b + 1e-9) else "NOT OK"
+    checked = 0
+    for val_str in non_empty:
+        val = _parse_bound_number(val_str)
+        if val is None:
+            continue
+        checked += 1
+        if not ((lo_b - 1e-9) <= val <= (hi_b + 1e-9)):
+            row.supplier_remark = "Not Okay"
+            return
+    if checked > 0:
+        row.supplier_remark = "Okay"
 
 
 def build_report_rows(detections: List[DetectionItem]) -> List[ReportRow]:
@@ -384,11 +418,18 @@ def generate_inspection_report_xlsx(
     # Apply mapped column widths across A..O (15 columns)
     for old_c, w in old_col_widths.items():
         new_c = _map_old_col(old_c)
-        ws.column_dimensions[get_column_letter(new_c)].width = 10.5 if old_c == 4 else w
-    ws.column_dimensions["D"].width = 10.5
-    ws.column_dimensions["E"].width = 10.0
-    ws.column_dimensions["F"].width = 10.0
-    ws.column_dimensions["G"].width = 8.5
+        if old_c == 4:
+            ws.column_dimensions[get_column_letter(new_c)].width = 10.0
+        elif 6 <= old_c <= 10:
+            ws.column_dimensions[get_column_letter(new_c)].width = 15.5
+        elif old_c == 11:
+            ws.column_dimensions[get_column_letter(new_c)].width = 14.0
+        else:
+            ws.column_dimensions[get_column_letter(new_c)].width = w
+    ws.column_dimensions["D"].width = 10.0
+    ws.column_dimensions["E"].width = 9.0
+    ws.column_dimensions["F"].width = 9.0
+    ws.column_dimensions["G"].width = 7.5
 
     # Copy top 8 rows' styles into 15-column grid
     for r in range(1, 9):
@@ -519,15 +560,15 @@ def generate_inspection_report_xlsx(
                         color="475569",
                     )
             if row_obj and c_idx == 14:
-                rem_up = (v or "").strip().upper()
-                if rem_up == "OK":
+                rem_low = (v or "").strip().lower()
+                if rem_low in ("okay", "ok"):
                     al.horizontal = "center"
                     cell.fill = copy(ok_fill)
                     cell.font = XLFont(name=cell.font.name, size=cell.font.size, bold=True, color="15803D")
-                elif rem_up == "NOT OK":
+                elif rem_low in ("not okay", "not ok"):
                     al.horizontal = "center"
                     cell.fill = copy(ng_fill)
-                    cell.font = XLFont(name=cell.font.name, size=cell.font.size, bold=True, color="B91C1C")
+                    cell.font = XLFont(name=cell.font.name, size=cell.font.size, bold=True, color="DC2626")
             cell.alignment = al
             if v and c_idx in (2, 3, 4, 5, 6, 8):
                 col_w = ws.column_dimensions[get_column_letter(c_idx)].width or 12
@@ -647,8 +688,8 @@ def generate_inspection_report_pdf(
         "ABBFormLbl",
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
-        fontSize=7.4 if is_landscape else 6.0,
-        leading=9.2 if is_landscape else 7.4,
+        fontSize=7.4 if is_landscape else 5.8,
+        leading=9.2 if is_landscape else 7.2,
         textColor=colors.black,
     )
     lbl_center = ParagraphStyle(
@@ -688,7 +729,7 @@ def generate_inspection_report_pdf(
         parent=cell_style,
         fontName="Helvetica-Bold",
         alignment=1,
-        textColor=colors.HexColor("#B91C1C"),
+        textColor=colors.HexColor("#DC2626"),
     )
     nm_style = ParagraphStyle(
         "ABBCellNm",
@@ -703,11 +744,11 @@ def generate_inspection_report_pdf(
     # 15 cols: SR, Param, Spec, Tol, Min, Max, Unit, Check, Act 1..5, SuppRem, ABBRem
     if is_landscape:
         # Usable width = 281 mm (A4 landscape 297mm - 16mm margins)
-        cw = [11 * mm, 27 * mm, 26 * mm, 18 * mm, 17 * mm, 17 * mm, 14 * mm, 28 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 12 * mm, 31 * mm, 32 * mm]
+        cw = [11 * mm, 26 * mm, 26 * mm, 18 * mm, 14 * mm, 14 * mm, 13 * mm, 26 * mm, 16 * mm, 16 * mm, 16 * mm, 16 * mm, 16 * mm, 27 * mm, 26 * mm]
         logo_h = 10.5 * mm
     else:
         # Usable width = 196 mm (A4 portrait 210mm - 14mm margins)
-        cw = [11 * mm, 19 * mm, 19 * mm, 14 * mm, 12.5 * mm, 12.5 * mm, 10 * mm, 21 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 7.5 * mm, 20.5 * mm, 19 * mm]
+        cw = [9.5 * mm, 17.5 * mm, 19.5 * mm, 13.5 * mm, 11 * mm, 11 * mm, 9 * mm, 19.5 * mm, 10 * mm, 10 * mm, 10 * mm, 10 * mm, 10 * mm, 19.5 * mm, 16 * mm]
         logo_h = 8.5 * mm
 
     if ABB_LOGO_PNG.exists():
@@ -815,12 +856,12 @@ def generate_inspection_report_pdf(
                 ]
 
             supp_txt = (r.supplier_remark or "").strip()
-            supp_up = supp_txt.upper()
-            if supp_up == "OK":
-                supp_para = Paragraph("OK", ok_style)
+            supp_low = supp_txt.lower()
+            if supp_low in ("okay", "ok"):
+                supp_para = Paragraph(html.escape(supp_txt), ok_style)
                 critical_row_styles.append(("BACKGROUND", (13, tbl_r), (13, tbl_r), colors.HexColor("#DCFCE7")))
-            elif supp_up == "NOT OK":
-                supp_para = Paragraph("NOT OK", ng_style)
+            elif supp_low in ("not okay", "not ok"):
+                supp_para = Paragraph(html.escape(supp_txt), ng_style)
                 critical_row_styles.append(("BACKGROUND", (13, tbl_r), (13, tbl_r), colors.HexColor("#FEE2E2")))
             else:
                 supp_para = Paragraph(html.escape(r.supplier_remark), cell_style)
@@ -856,8 +897,8 @@ def generate_inspection_report_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("TOPPADDING", (0, 0), (-1, -1), 3),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                ("LEFTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 1.8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 1.8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 1.5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 1.5),
                 *critical_row_styles,
             ]
         )

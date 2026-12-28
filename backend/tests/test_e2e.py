@@ -353,6 +353,8 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert r_meta.status_code == 200
 
     # Priority numbering verification: 1=Material, 2=Surface Code, 3=Surface Treatment, 4..N=Dimensions/Specs
+    assert job["report_metadata"]["inv_no"] == "NA"
+    assert job["report_metadata"]["inspection_plan"] == "NA"
     rows = job["report_rows"]
     assert rows[0]["sr_no"] == "1" and rows[0]["parameter"] == "Material Specification"
     assert rows[1]["sr_no"] == "2" and rows[1]["parameter"] == "Surface Code" and rows[1]["specification"] == "Natural surface code"
@@ -383,7 +385,7 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     }
     edited_rows[idx_17_b] = {
         **edited_rows[idx_17_b],
-        "actual_dim_1": "99.9",
+        "actual_dim_1": "17.02",
         "actual_dim_2": "17.05",
         "supplier_remark": "",
         "abb_remark": "",
@@ -395,8 +397,8 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     r_rows = client.patch(f"/api/jobs/{job_id}/report-rows", json=edited_rows)
     assert r_rows.status_code == 200
     patched_rows = r_rows.json()["report_rows"]
-    assert patched_rows[idx_17_a]["supplier_remark"] == "NOT OK"
-    assert patched_rows[idx_17_b]["supplier_remark"] == "OK"
+    assert patched_rows[idx_17_a]["supplier_remark"] == "Not Okay"
+    assert patched_rows[idx_17_b]["supplier_remark"] == "Okay"
     assert patched_rows[row_15_idx_list]["not_measurable"] is True
 
     # Test apply-iso2768 class switch cleanly
@@ -484,18 +486,18 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
 
     xl_17_a = 9 + idx_17_a
     xl_17_b = 9 + idx_17_b
-    assert ws.cell(xl_17_a, 14).value == "NOT OK"
+    assert ws.cell(xl_17_a, 14).value == "Not Okay"
     assert str(ws.cell(xl_17_a, 14).fill.fgColor.rgb or "").endswith("FEE2E2")
-    assert ws.cell(xl_17_b, 14).value == "OK"
+    assert ws.cell(xl_17_b, 14).value == "Okay"
     assert str(ws.cell(xl_17_b, 14).fill.fgColor.rgb or "").endswith("DCFCE7")
 
-    # Check ReportLab PDF contains Tol/Min/Max/Unit, Not Measurable merged row, NOT OK/OK, & no Characteristic Description
+    # Check ReportLab PDF contains Tol/Min/Max/Unit, Not Measurable merged row, Not Okay/Okay, & no Characteristic Description
     with pdfplumber.open(str(tmp_path / "inspection_report.pdf")) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
         for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Tol", "Min", "Max", "Unit", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
             assert col in text, f"Missing '{col}' in ABB report PDF"
         assert "Not Measurable" in text
-        assert "NOT OK" in text
+        assert "Not Okay" in text
         assert "Characteristic Description" not in text
         tables = pdf.pages[0].extract_tables()
         row_15_cells = next(
@@ -739,4 +741,51 @@ def test_obs_surface_code_resolution_and_detection(tmp_path: Path) -> None:
     # Verify DELETE /api/jobs/{job_id} deletes persisted files & returns 404 thereafter
     r_del = client.delete(f"/api/jobs/{job['job_id']}")
     assert r_del.status_code == 200 and r_del.json()["deleted"] == job["job_id"]
+    assert client.get(f"/api/jobs/{job['job_id']}").status_code == 404
+
+
+def test_supplier_remark_auto_okay_not_okay(tmp_path: Path) -> None:
+    """Verify Supplier Remark auto-evaluates to 'Okay' (green) or 'Not Okay' (red) from Min/Max limits."""
+    from app.core.dimension_detector import evaluate_supplier_remark
+
+    assert evaluate_supplier_remark("14.9 mm", "15.1 mm", ["14.9", "15.0", "15.1", "", ""]) == "Okay"
+    assert evaluate_supplier_remark("14.9 mm", "15.1 mm", ["15.0", "15.12", "", "", ""]) == "Not Okay"
+    assert evaluate_supplier_remark("14.9 mm", "15.1 mm", ["14.85", "", "", "", ""]) == "Not Okay"
+    assert evaluate_supplier_remark("14.9 mm", "15.1 mm", ["", "", "", "", ""]) == ""
+    assert evaluate_supplier_remark("", "", ["15.0", "", "", "", ""]) is None
+
+    # End-to-end persistence in PATCH /report-rows + Excel font colors (green vs red)
+    sample_pdf = tmp_path / "remark_abb.pdf"
+    create_sample_abb_drawing_pdf(sample_pdf)
+    client = TestClient(app)
+    job = _run_upload_job(client, sample_pdf)
+    assert job["current_stage"] == "completed"
+
+    rows = list(job["report_rows"])
+    idx_15 = next(i for i, r in enumerate(rows) if "15" in r["specification"] and r["min_limit"])
+    idx_17 = next(i for i, r in enumerate(rows) if "17" in r["specification"] and r["min_limit"])
+    rows[idx_15] = {**rows[idx_15], "actual_dim_1": "15.0", "actual_dim_2": "15.1"}
+    rows[idx_17] = {**rows[idx_17], "actual_dim_1": "17.0", "actual_dim_2": "18.2"}
+
+    r_save = client.patch(f"/api/jobs/{job['job_id']}/report-rows", json=rows)
+    assert r_save.status_code == 200
+    saved_rows = r_save.json()["report_rows"]
+    assert saved_rows[idx_15]["supplier_remark"] == "Okay"
+    assert saved_rows[idx_17]["supplier_remark"] == "Not Okay"
+
+    exp_xl = client.get(f"/api/jobs/{job['job_id']}/export/inspection_report_xlsx")
+    assert exp_xl.status_code == 200
+    xl_path = tmp_path / "remark_report.xlsx"
+    xl_path.write_bytes(exp_xl.content)
+    wb = openpyxl.load_workbook(str(xl_path))
+    ws = wb.active
+    assert ws.cell(9 + idx_15, 14).value == "Okay"
+    assert "15803D" in str(ws.cell(9 + idx_15, 14).font.color.rgb)
+    assert ws.cell(9 + idx_17, 14).value == "Not Okay"
+    assert "DC2626" in str(ws.cell(9 + idx_17, 14).font.color.rgb)
+
+    # Verify DELETE /api/jobs/{job_id} removes the job cleanly
+    del_res = client.delete(f"/api/jobs/{job['job_id']}")
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "deleted"
     assert client.get(f"/api/jobs/{job['job_id']}").status_code == 404

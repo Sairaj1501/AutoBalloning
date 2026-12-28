@@ -36,6 +36,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   });
 
   const handleDeleteClick = async (j: JobRecord) => {
+    if (!window.confirm(`Delete "${j.filename}" (ID: ${j.job_id})?`)) {
+      return;
+    }
     setDeletingId(j.job_id);
     try {
       await onDeleteJob(j.job_id);
@@ -47,7 +50,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   return (
     <div>
       <div className="card">
-        <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 12 }}>
           <div>
             <h2 className="card-title">Previously Processed Drawings &amp; Outputs</h2>
             <div className="card-subtitle">
@@ -55,39 +58,50 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-              <Search
-                size={14}
-                style={{ position: "absolute", left: 9, color: "var(--text-muted)", pointerEvents: "none" }}
-              />
-              <input
-                type="text"
-                className="input-inline"
-                style={{ width: 250, paddingLeft: 28, paddingRight: searchQuery ? 26 : 8 }}
-                placeholder="Search file, ID, or status..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  title="Clear search"
-                  onClick={() => setSearchQuery("")}
-                  style={{
-                    position: "absolute",
-                    right: 6,
-                    border: "none",
-                    background: "transparent",
-                    cursor: "pointer",
-                    color: "var(--text-muted)",
-                    display: "flex",
-                    padding: 2,
-                  }}
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setSearchQuery(searchQuery.trim());
+              }}
+              style={{ display: "flex", alignItems: "center", gap: 6 }}
+            >
+              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                <Search
+                  size={14}
+                  style={{ position: "absolute", left: 9, color: "var(--text-muted)", pointerEvents: "none" }}
+                />
+                <input
+                  type="text"
+                  className="input-inline"
+                  style={{ width: 240, paddingLeft: 28, paddingRight: searchQuery ? 26 : 8 }}
+                  placeholder="Search file, ID, or status..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    title="Clear search"
+                    onClick={() => setSearchQuery("")}
+                    style={{
+                      position: "absolute",
+                      right: 6,
+                      border: "none",
+                      background: "transparent",
+                      cursor: "pointer",
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      padding: 2,
+                    }}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              <button type="submit" className="btn">
+                <Search size={14} /> Search
+              </button>
+            </form>
             <button className="btn" onClick={onRefresh}>
               <RefreshCw size={15} /> Refresh
             </button>
@@ -123,6 +137,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 {filteredJobs.map((j) => {
                   const isDone = j.current_stage === "completed";
                   const isFail = j.current_stage === "failed";
+                  const isDeleting = deletingId === j.job_id;
                   return (
                     <tr key={j.job_id}>
                       <td>
@@ -178,12 +193,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                           <button
                             type="button"
                             className="btn btn-sm"
-                            style={{ color: "var(--abb-red-dark)", borderColor: "#fecaca" }}
-                            title="Delete this file and its outputs"
-                            disabled={deletingId === j.job_id}
+                            style={{ color: "var(--status-red)", borderColor: "#fca5a5" }}
+                            disabled={isDeleting}
+                            title="Delete job and generated files"
                             onClick={() => handleDeleteClick(j)}
                           >
-                            <Trash2 size={13} /> {deletingId === j.job_id ? "Deleting..." : "Delete"}
+                            <Trash2 size={13} /> {isDeleting ? "Deleting..." : "Delete"}
                           </button>
                         </div>
                       </td>
