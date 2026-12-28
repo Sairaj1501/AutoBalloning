@@ -155,11 +155,30 @@ export function getSourcePdfUrl(jobId: string): string {
   return `${API_BASE}/jobs/${jobId}/source-pdf`;
 }
 
+export type OrientationOption = "portrait" | "landscape";
+
 export function getExportPdfUrl(
   jobId: string,
-  kind: "combined" | "ballooned_drawing" | "inspection_report" | "inspection_report_xlsx" | "debug_pdf",
-  cacheBust?: string
+  kind:
+    | "combined"
+    | "ballooned_drawing"
+    | "ballooned_drawing_landscape"
+    | "ballooned_drawing_portrait"
+    | "inspection_report"
+    | "inspection_report_portrait"
+    | "inspection_report_landscape"
+    | "inspection_report_xlsx"
+    | "debug_pdf",
+  cacheBust?: string,
+  options?: {
+    drawingOrientation?: OrientationOption;
+    reportOrientation?: OrientationOption;
+  }
 ): string {
-  const q = cacheBust ? `?v=${encodeURIComponent(cacheBust)}` : "";
-  return `${API_BASE}/jobs/${jobId}/export/${kind}${q}`;
+  const params = new URLSearchParams();
+  if (cacheBust) params.set("v", cacheBust);
+  if (options?.drawingOrientation) params.set("drawing_orientation", options.drawingOrientation);
+  if (options?.reportOrientation) params.set("report_orientation", options.reportOrientation);
+  const q = params.toString();
+  return `${API_BASE}/jobs/${jobId}/export/${kind}${q ? `?${q}` : ""}`;
 }

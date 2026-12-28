@@ -85,7 +85,47 @@ RE_ADMIN_NOISE = re.compile(
 )
 
 
-def default_checking_method(subtype: str, det_type: Optional[DetectionType] = None) -> str:
+def _extract_tolerance_value_mm(tolerance: Optional[str]) -> Optional[float]:
+    """Return the largest deviation magnitude in mm from a dimensional tolerance string, or None."""
+    if not tolerance:
+        return None
+    s = tolerance.strip()
+    if not s or any(tok in s.lower() for tok in ("°", "'", "deg")):
+        return None
+    # Remove ISO 2768 tags and fit codes (e.g. H7, g6) before extracting numeric mm values.
+    cleaned = re.sub(r"\(?\b(?:DIN\s*)?ISO\s*2768[^)]*\)?", "", s, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b[A-Za-z]{1,2}\d{1,2}\b", "", cleaned)
+    cleaned = re.sub(r"(\d)\s*mm\b", r"\1", cleaned, flags=re.IGNORECASE)
+    nums = re.findall(r"(?<![A-Za-z])(\d+(?:[.,]\d+)?)(?![A-Za-z])", cleaned)
+    if not nums:
+        return None
+    vals: List[float] = []
+    for n in nums:
+        try:
+            vals.append(abs(float(n.replace(",", "."))))
+        except ValueError:
+            continue
+    max_val = max(vals) if vals else 0.0
+    return max_val if max_val > 0.0 else None
+
+
+def checking_method_for_tolerance(tolerance: Optional[str]) -> Optional[str]:
+    """Map a dimensional mm tolerance magnitude to the required inspection instrument."""
+    tol_val = _extract_tolerance_value_mm(tolerance)
+    if tol_val is None:
+        return None
+    if tol_val < 0.1:
+        return "Micrometer"
+    if tol_val <= 1.0:
+        return "Vernier / Height Gauge"
+    return "Measuring Tape"
+
+
+def default_checking_method(
+    subtype: str,
+    det_type: Optional[DetectionType] = None,
+    tolerance: Optional[str] = None,
+) -> str:
     sub = (subtype or "").lower()
     if det_type == DetectionType.SURFACE_ROUGHNESS or sub in ("roughness", "surface_finish"):
         return "Surface Roughness Tester"
@@ -101,14 +141,19 @@ def default_checking_method(subtype: str, det_type: Optional[DetectionType] = No
         return "Visual / Edge Gauge"
     if det_type == DetectionType.GDT or sub == "gdt":
         return "CMM / Surface Plate & Dial Gauge"
-    if sub in ("diameter",):
-        return "Pin Gauge / Vernier Caliper"
-    if sub in ("radius",):
-        return "Radius Gauge / Optical Profile"
     if sub in ("angular", "compound"):
         return "Bevel Protractor / CMM"
     if sub in ("thread",):
         return "Thread Plug / Ring Gauge"
+
+    tol_method = checking_method_for_tolerance(tolerance)
+    if tol_method:
+        return tol_method
+
+    if sub in ("diameter",):
+        return "Pin Gauge / Vernier Caliper"
+    if sub in ("radius",):
+        return "Radius Gauge / Optical Profile"
     return "Vernier Caliper / Micrometer"
 
 

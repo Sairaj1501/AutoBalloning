@@ -377,7 +377,7 @@ def rebuild_outputs_after_edit(
         drawing_metadata=job.drawing_metadata,
         report_metadata=job.report_metadata,
     )
-    for lk in ("combined_landscape", "ballooned_drawing_landscape"):
+    for lk in ("combined_landscape",):
         job.outputs.pop(lk, None)
     job.outputs.update(exported)
     job.validation = validate_detections_and_report(

@@ -375,11 +375,11 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert r_iso.status_code == 200
     assert r_iso.json()["general_tolerance_standard"] == "DIN ISO 2768-cK"
 
-    # Verify page geometry preserved AND 12-column ABB Excel + PDF report generated cleanly
+    # Verify drawing defaults to landscape while portrait remains available, and report defaults to portrait while landscape remains available
     in_doc = fitz.open(str(sample_pdf))
     in_pg = in_doc[0]
 
-    for kind in ("combined", "ballooned_drawing", "inspection_report", "debug_pdf"):
+    for kind in ("combined", "ballooned_drawing", "ballooned_drawing_portrait", "inspection_report", "inspection_report_landscape", "debug_pdf"):
         exp = client.get(f"/api/jobs/{job_id}/export/{kind}")
         assert exp.status_code == 200
         assert exp.headers["content-type"] == "application/pdf"
@@ -387,13 +387,34 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
         out_file.write_bytes(exp.content)
         out_doc = fitz.open(str(out_file))
         assert len(out_doc) >= 1
-        if kind in ("combined", "ballooned_drawing", "debug_pdf"):
-            opg = out_doc[0]
+        opg = out_doc[0]
+        if kind in ("combined", "ballooned_drawing"):
+            assert opg.rect.width > opg.rect.height
+            assert opg.mediabox == in_pg.mediabox
+            assert opg.cropbox == in_pg.cropbox
+            if kind == "combined" and len(out_doc) > 1:
+                rpg = out_doc[-1]
+                assert rpg.rect.height > rpg.rect.width
+        elif kind in ("ballooned_drawing_portrait", "debug_pdf"):
             assert opg.rect == in_pg.rect
             assert opg.mediabox == in_pg.mediabox
             assert opg.cropbox == in_pg.cropbox
             assert opg.rotation == in_pg.rotation
+        elif kind == "inspection_report":
+            assert opg.rect.height > opg.rect.width
+        elif kind == "inspection_report_landscape":
+            assert opg.rect.width > opg.rect.height
         out_doc.close()
+
+    # Verify custom combined orientation (Portrait Drawing + Landscape Report)
+    exp_custom = client.get(
+        f"/api/jobs/{job_id}/export/combined?drawing_orientation=portrait&report_orientation=landscape"
+    )
+    assert exp_custom.status_code == 200
+    custom_doc = fitz.open(stream=exp_custom.content, filetype="pdf")
+    assert custom_doc[0].rect.height > custom_doc[0].rect.width
+    assert custom_doc[-1].rect.width > custom_doc[-1].rect.height
+    custom_doc.close()
 
     in_doc.close()
 
@@ -459,16 +480,51 @@ def test_rotated_page_geometry_and_cropbox_preservation(tmp_path: Path) -> None:
 
     in_doc = fitz.open(str(rot_pdf))
     in_pg = in_doc[0]
-    for kind in ("combined", "ballooned_drawing", "debug_pdf"):
+    for kind in ("combined", "ballooned_drawing", "ballooned_drawing_portrait", "debug_pdf"):
         exp = client.get(f"/api/jobs/{job['job_id']}/export/{kind}")
         assert exp.status_code == 200
         out_file = tmp_path / f"rot_{kind}.pdf"
         out_file.write_bytes(exp.content)
         out_doc = fitz.open(str(out_file))
         opg = out_doc[0]
-        assert opg.rotation == 90
         assert opg.mediabox == in_pg.mediabox
         assert opg.cropbox == in_pg.cropbox
-        assert opg.rect == in_pg.rect
+        if kind in ("ballooned_drawing_portrait", "debug_pdf"):
+            assert opg.rotation == 90
+            assert opg.rect == in_pg.rect
+        else:
+            assert opg.rect.width > opg.rect.height
         out_doc.close()
     in_doc.close()
+
+
+def test_tolerance_based_checking_method() -> None:
+    """Verify tolerance-based Checking Method selection for dimensional characteristics."""
+    from app.core.engineering_notes_detector import default_checking_method
+
+    # < 0.1 mm -> Micrometer
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.05") == "Micrometer"
+    assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="+0.08 / -0.02 mm") == "Micrometer"
+    assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="±0,09") == "Micrometer"
+
+    # 0.1 to 1.0 mm -> Vernier / Height Gauge
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.1") == "Vernier / Height Gauge"
+    assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="±0.2 mm") == "Vernier / Height Gauge"
+    assert default_checking_method("chamfer", DetectionType.DIMENSION, tolerance="±0.5") == "Vernier / Height Gauge"
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±1.0") == "Vernier / Height Gauge"
+    assert default_checking_method("depth", DetectionType.DIMENSION, tolerance="+0.3 / -0.1") == "Vernier / Height Gauge"
+
+    # > 1.0 mm -> Measuring Tape
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±1.2") == "Measuring Tape"
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±2.0 mm") == "Measuring Tape"
+    assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="+1.5 / -0.2") == "Measuring Tape"
+
+    # Non-dimensional & excluded types retain specialized checking methods
+    assert default_checking_method("angular", DetectionType.DIMENSION, tolerance="±0.05°") == "Bevel Protractor / CMM"
+    assert default_checking_method("thread", DetectionType.DIMENSION, tolerance="±0.05") == "Thread Plug / Ring Gauge"
+    assert default_checking_method("gdt", DetectionType.GDT, tolerance="0.05") == "CMM / Surface Plate & Dial Gauge"
+    assert default_checking_method("material", DetectionType.MATERIAL, tolerance="±0.05") == "Material Certificate (EN 10204 3.1)"
+
+    # Fit-only or blank tolerances fall back to subtype defaults
+    assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="H7") == "Pin Gauge / Vernier Caliper"
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="") == "Vernier Caliper / Micrometer"

@@ -734,7 +734,7 @@ def detect_dimensions_with_audit(
             parameter=parameter,
             specification=nominal,
             applicable_general_tolerance=applicable_gen_tol,
-            checking_method=default_checking_method(subtype, DetectionType.DIMENSION),
+            checking_method=default_checking_method(subtype, DetectionType.DIMENSION, tolerance=tol),
             page_number=ctx.page_number,
             raw_text=txt,
             nominal=nominal,

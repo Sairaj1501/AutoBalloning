@@ -14,7 +14,7 @@ mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 
 from .core.engineering_notes_detector import default_checking_method
-from .core.exporter import export_pdfs
+from .core.exporter import build_combined_pdf, export_pdfs
 from .core.iso2768 import lookup_iso2768_t2_tolerance, lookup_iso2768_tolerance, parse_iso2768_designation
 from .core.pipeline import init_stages, rebuild_outputs_after_edit, run_processing_pipeline
 from .models import (
@@ -107,21 +107,51 @@ def get_source_pdf(job_id: str) -> FileResponse:
 
 
 @app.get("/api/jobs/{job_id}/export/{export_kind}")
-def download_export(job_id: str, export_kind: str) -> FileResponse:
+def download_export(
+    job_id: str,
+    export_kind: str,
+    drawing_orientation: str = "landscape",
+    report_orientation: str = "portrait",
+) -> FileResponse:
     job = load_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    if export_kind not in (
+    allowed_kinds = (
         "combined",
         "ballooned_drawing",
+        "ballooned_drawing_landscape",
+        "ballooned_drawing_portrait",
         "inspection_report",
+        "inspection_report_portrait",
+        "inspection_report_landscape",
         "inspection_report_xlsx",
         "debug_pdf",
-    ):
+    )
+    if export_kind not in allowed_kinds:
         raise HTTPException(status_code=400, detail="Invalid export_kind")
 
-    file_path = job.outputs.get(export_kind)
+    d_ori = "portrait" if (drawing_orientation or "").lower() == "portrait" else "landscape"
+    r_ori = "landscape" if (report_orientation or "").lower() == "landscape" else "portrait"
+
+    if export_kind == "ballooned_drawing":
+        resolved_key = f"ballooned_drawing_{d_ori}"
+        file_path = job.outputs.get(resolved_key) or job.outputs.get("ballooned_drawing")
+    elif export_kind == "inspection_report":
+        resolved_key = f"inspection_report_{r_ori}"
+        file_path = job.outputs.get(resolved_key) or job.outputs.get("inspection_report")
+    elif export_kind == "combined" and (d_ori != "landscape" or r_ori != "portrait"):
+        draw_p = job.outputs.get(f"ballooned_drawing_{d_ori}") or job.outputs.get("ballooned_drawing")
+        rep_p = job.outputs.get(f"inspection_report_{r_ori}") or job.outputs.get("inspection_report")
+        if draw_p and rep_p and Path(draw_p).exists() and Path(rep_p).exists():
+            custom_combined = get_output_dir(job_id) / f"Combined_Drawing_{d_ori.title()}_Report_{r_ori.title()}.pdf"
+            build_combined_pdf(draw_p, rep_p, str(custom_combined))
+            file_path = str(custom_combined)
+        else:
+            file_path = job.outputs.get("combined")
+    else:
+        file_path = job.outputs.get(export_kind)
+
     if not file_path or not Path(file_path).exists():
         raise HTTPException(status_code=404, detail="Exported file not ready")
 
@@ -167,7 +197,7 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
         if payload.type == DetectionType.SURFACE_TREATMENT
         else f"{payload.subtype.title()} Dimension"
     )
-    chk_val = payload.checking_method or default_checking_method(payload.subtype, payload.type)
+    chk_val = payload.checking_method or default_checking_method(payload.subtype, payload.type, tolerance=payload.tolerance)
 
     new_item = DetectionItem(
         id=str(uuid.uuid4())[:8],
@@ -215,6 +245,8 @@ def update_detection(job_id: str, det_id: str, payload: DetectionUpdateRequest) 
         target.specification = target.nominal or target.raw_text
     if "nominal" in data and "specification" not in data:
         target.specification = target.nominal
+    if "tolerance" in data and "checking_method" not in data:
+        target.checking_method = default_checking_method(target.subtype, target.type, tolerance=target.tolerance)
     if "balloon_pos" in data:
         target.manual_modified = True
     if "status" not in data:
@@ -317,13 +349,19 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
     for r in rows:
         target = by_id.get(r.detection_id) if r.detection_id else by_no.get(r.sr_no)
         if target is not None:
+            tol_changed = r.tolerance != target.tolerance
+            chk_unchanged = not r.checking_method or r.checking_method == target.checking_method
             if r.parameter:
                 target.parameter = r.parameter
             if r.specification:
                 target.specification = r.specification
                 target.nominal = r.specification
             target.tolerance = r.tolerance
-            if r.checking_method:
+            if tol_changed and chk_unchanged:
+                updated_chk = default_checking_method(target.subtype, target.type, tolerance=r.tolerance)
+                target.checking_method = updated_chk
+                r.checking_method = updated_chk
+            elif r.checking_method:
                 target.checking_method = r.checking_method
 
     upload_path = get_upload_path(job_id, job.filename)
@@ -369,6 +407,7 @@ def apply_iso2768_class(job_id: str, payload: dict) -> JobRecord:
             if iso_tol:
                 d.tolerance = iso_tol
                 d.applicable_general_tolerance = iso_tol
+                d.checking_method = default_checking_method(d.subtype, d.type, tolerance=iso_tol)
         elif d.type == DetectionType.GDT and geom_cls and not any(ch.isdigit() for ch in d.raw_text):
             t2_tol = lookup_iso2768_t2_tolerance(d.specification or d.raw_text, geom_cls)
             if t2_tol:

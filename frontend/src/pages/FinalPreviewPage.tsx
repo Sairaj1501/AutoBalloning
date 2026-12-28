@@ -3,6 +3,7 @@ import { CheckCircle2, Download, Edit3, FileCheck2, FileSpreadsheet, Save } from
 import { JobRecord, ReportMetadata, ReportRow } from "../types";
 import { PdfViewer } from "../components/PdfViewer";
 import {
+  OrientationOption,
   applyIso2768Standard,
   approveJob,
   getExportPdfUrl,
@@ -60,6 +61,11 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
   const [applyingIso, setApplyingIso] = useState(false);
   const [showMetaEditor, setShowMetaEditor] = useState(false);
   const [editReportMode, setEditReportMode] = useState(true);
+  const [drawingOrientation, setDrawingOrientation] = useState<OrientationOption>("landscape");
+  const [reportOrientation, setReportOrientation] = useState<OrientationOption>("portrait");
+  const [reportViewMode, setReportViewMode] = useState<"table" | "pdf">("table");
+  const [reportPageNumber, setReportPageNumber] = useState(1);
+  const [reportPageCount, setReportPageCount] = useState(1);
   const [isoChoice, setIsoChoice] = useState<string>(
     job.general_tolerance_standard || "DIN ISO 2768-mK"
   );
@@ -214,26 +220,67 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
             >
               <CheckCircle2 size={15} /> {job.approved ? "Approved for Export" : "Approve Output"}
             </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 4, border: "1px solid var(--border)", borderRadius: 4, padding: "2px 6px", background: "var(--bg-subtle)" }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginRight: 2 }}>Drawing:</span>
+              <button
+                type="button"
+                className={`btn btn-sm ${drawingOrientation === "landscape" ? "btn-dark" : ""}`}
+                onClick={() => setDrawingOrientation("landscape")}
+              >
+                Landscape
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${drawingOrientation === "portrait" ? "btn-dark" : ""}`}
+                onClick={() => setDrawingOrientation("portrait")}
+              >
+                Portrait
+              </button>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4, border: "1px solid var(--border)", borderRadius: 4, padding: "2px 6px", background: "var(--bg-subtle)" }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginRight: 2 }}>Report:</span>
+              <button
+                type="button"
+                className={`btn btn-sm ${reportOrientation === "portrait" ? "btn-dark" : ""}`}
+                onClick={() => setReportOrientation("portrait")}
+              >
+                Portrait
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${reportOrientation === "landscape" ? "btn-dark" : ""}`}
+                onClick={() => setReportOrientation("landscape")}
+              >
+                Landscape
+              </button>
+            </div>
             <a
               className="btn btn-primary"
-              href={getExportPdfUrl(job.job_id, "combined", job.updated_at)}
+              href={getExportPdfUrl(job.job_id, "combined", job.updated_at, {
+                drawingOrientation,
+                reportOrientation,
+              })}
               download
             >
               <Download size={15} /> Combined PDF
             </a>
             <a
               className="btn"
-              href={getExportPdfUrl(job.job_id, "ballooned_drawing", job.updated_at)}
+              href={getExportPdfUrl(job.job_id, "ballooned_drawing", job.updated_at, {
+                drawingOrientation,
+              })}
               download
             >
-              <Download size={15} /> Ballooned Drawing
+              <Download size={15} /> Ballooned Drawing ({drawingOrientation === "landscape" ? "Landscape" : "Portrait"})
             </a>
             <a
               className="btn"
-              href={getExportPdfUrl(job.job_id, "inspection_report", job.updated_at)}
+              href={getExportPdfUrl(job.job_id, "inspection_report", job.updated_at, {
+                reportOrientation,
+              })}
               download
             >
-              <Download size={15} /> Report PDF
+              <Download size={15} /> Report PDF ({reportOrientation === "portrait" ? "Portrait" : "Landscape"})
             </a>
             {job.outputs?.inspection_report_xlsx && (
               <a
@@ -305,7 +352,21 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">Ballooned Production Drawing</h2>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${drawingOrientation === "landscape" ? "btn-dark" : ""}`}
+                onClick={() => setDrawingOrientation("landscape")}
+              >
+                Landscape
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${drawingOrientation === "portrait" ? "btn-dark" : ""}`}
+                onClick={() => setDrawingOrientation("portrait")}
+              >
+                Portrait
+              </button>
               {pageCount > 1 && (
                 <>
                   <button className="btn btn-sm" disabled={pageNumber <= 1} onClick={() => setPageNumber((p) => p - 1)}>
@@ -329,7 +390,9 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
           </div>
 
           <PdfViewer
-            src={getExportPdfUrl(job.job_id, "ballooned_drawing", job.updated_at)}
+            src={getExportPdfUrl(job.job_id, "ballooned_drawing", job.updated_at, {
+              drawingOrientation,
+            })}
             pageNumber={pageNumber}
             onPageCount={setPageCount}
             scale={scale}
@@ -349,20 +412,74 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                   </div>
                 </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button
-                  className={`btn btn-sm ${editReportMode ? "btn-dark" : ""}`}
-                  onClick={() => setEditReportMode((v) => !v)}
+                  type="button"
+                  className={`btn btn-sm ${reportOrientation === "portrait" ? "btn-dark" : ""}`}
+                  onClick={() => {
+                    setReportOrientation("portrait");
+                    setReportPageNumber(1);
+                  }}
                 >
-                  <Edit3 size={13} /> {editReportMode ? "Inline Edit On" : "View Only"}
+                  Portrait
                 </button>
                 <button
-                  className="btn btn-sm btn-primary"
-                  disabled={savingRows || !rowsDirty}
-                  onClick={handleSaveRows}
+                  type="button"
+                  className={`btn btn-sm ${reportOrientation === "landscape" ? "btn-dark" : ""}`}
+                  onClick={() => {
+                    setReportOrientation("landscape");
+                    setReportPageNumber(1);
+                  }}
                 >
-                  <Save size={13} /> {savingRows ? "Saving..." : rowsDirty ? "Save Report Changes*" : "Report Saved"}
+                  Landscape
                 </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${reportViewMode === "pdf" ? "btn-dark" : ""}`}
+                  onClick={() => setReportViewMode((m) => (m === "table" ? "pdf" : "table"))}
+                >
+                  {reportViewMode === "pdf" ? "Edit Table" : "Preview PDF"}
+                </button>
+                {reportViewMode === "pdf" && reportPageCount > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={reportPageNumber <= 1}
+                      onClick={() => setReportPageNumber((p) => p - 1)}
+                    >
+                      Prev
+                    </button>
+                    <span style={{ fontSize: 12 }}>
+                      {reportPageNumber}/{reportPageCount}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={reportPageNumber >= reportPageCount}
+                      onClick={() => setReportPageNumber((p) => p + 1)}
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                {reportViewMode === "table" && (
+                  <>
+                    <button
+                      className={`btn btn-sm ${editReportMode ? "btn-dark" : ""}`}
+                      onClick={() => setEditReportMode((v) => !v)}
+                    >
+                      <Edit3 size={13} /> {editReportMode ? "Inline Edit On" : "View Only"}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-primary"
+                      disabled={savingRows || !rowsDirty}
+                      onClick={handleSaveRows}
+                    >
+                      <Save size={13} /> {savingRows ? "Saving..." : rowsDirty ? "Save Report Changes*" : "Report Saved"}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -392,6 +509,17 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
             </div>
           </div>
 
+          {reportViewMode === "pdf" ? (
+            <PdfViewer
+              src={getExportPdfUrl(job.job_id, "inspection_report", job.updated_at, {
+                reportOrientation,
+              })}
+              pageNumber={reportPageNumber}
+              onPageCount={setReportPageCount}
+              scale={scale}
+              showBalloons={false}
+            />
+          ) : (
           <div className="table-wrap" style={{ maxHeight: "64vh", overflowY: "auto" }}>
             <table>
               <thead>
@@ -512,6 +640,7 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
               </tbody>
             </table>
           </div>
+          )}
         </div>
       </div>
     </div>

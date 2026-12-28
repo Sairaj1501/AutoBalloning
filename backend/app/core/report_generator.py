@@ -180,7 +180,7 @@ def build_report_rows(detections: List[DetectionItem]) -> List[ReportRow]:
             continue
         spec = _clean_blank(d.specification) or _clean_blank(d.nominal) or d.raw_text.strip()
         tol = _clean_blank(d.tolerance)
-        chk = _clean_blank(d.checking_method) or default_checking_method(d.subtype, d.type)
+        chk = _clean_blank(d.checking_method) or default_checking_method(d.subtype, d.type, tolerance=tol)
         rows.append(
             ReportRow(
                 sr_no=d.balloon_no,
@@ -378,15 +378,17 @@ def generate_inspection_report_pdf(
     rows: List[ReportRow],
     metadata: Optional[Dict[str, str]] = None,
     report_meta: Optional[ReportMetadata] = None,
+    orientation: str = "portrait",
 ) -> None:
     """Generate paginated ReportLab PDF reproducing exact ABB Inspection Report.xls 12-column structure & footer."""
     rm = report_meta or init_report_metadata_from_drawing(metadata or {})
+    is_landscape = (orientation or "portrait").strip().lower() == "landscape"
 
     doc = SimpleDocTemplate(
         output_pdf_path,
-        pagesize=landscape(A4),
-        leftMargin=8 * mm,
-        rightMargin=8 * mm,
+        pagesize=landscape(A4) if is_landscape else A4,
+        leftMargin=(8 if is_landscape else 7) * mm,
+        rightMargin=(8 if is_landscape else 7) * mm,
         topMargin=8 * mm,
         bottomMargin=8 * mm,
     )
@@ -396,8 +398,8 @@ def generate_inspection_report_pdf(
         "ABBTitleMain",
         parent=styles["Heading1"],
         fontName="Times-Bold",
-        fontSize=15,
-        leading=18,
+        fontSize=15 if is_landscape else 13,
+        leading=18 if is_landscape else 16,
         alignment=1,
         textColor=colors.black,
     )
@@ -405,8 +407,8 @@ def generate_inspection_report_pdf(
         "ABBFormLbl",
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
-        fontSize=7.4,
-        leading=9.2,
+        fontSize=7.4 if is_landscape else 6.0,
+        leading=9.2 if is_landscape else 7.4,
         textColor=colors.black,
     )
     lbl_center = ParagraphStyle(
@@ -418,8 +420,8 @@ def generate_inspection_report_pdf(
         "ABBCellVal",
         parent=styles["Normal"],
         fontName="Helvetica",
-        fontSize=7.3,
-        leading=8.8,
+        fontSize=7.3 if is_landscape else 6.0,
+        leading=8.8 if is_landscape else 7.4,
         textColor=colors.HexColor("#111317"),
     )
     sr_style = ParagraphStyle(
@@ -432,12 +434,17 @@ def generate_inspection_report_pdf(
 
     elements = []
 
-    # Col widths summing to ~281 mm (A4 landscape usable width = 281mm)
     # 12 cols: SR, Param, Spec, Tol, Check, Act 1..5, SuppRem, ABBRem
-    cw = [14 * mm, 32 * mm, 36 * mm, 28 * mm, 34 * mm, 14 * mm, 14 * mm, 14 * mm, 14 * mm, 14 * mm, 32 * mm, 33 * mm]
+    if is_landscape:
+        # Usable width = 281 mm (A4 landscape 297mm - 16mm margins)
+        cw = [14 * mm, 32 * mm, 36 * mm, 28 * mm, 34 * mm, 14 * mm, 14 * mm, 14 * mm, 14 * mm, 14 * mm, 32 * mm, 33 * mm]
+        logo_h = 10.5 * mm
+    else:
+        # Usable width = 196 mm (A4 portrait 210mm - 14mm margins)
+        cw = [12 * mm, 22 * mm, 26 * mm, 20 * mm, 26 * mm, 9 * mm, 9 * mm, 9 * mm, 9 * mm, 9 * mm, 23 * mm, 22 * mm]
+        logo_h = 8.5 * mm
 
     if ABB_LOGO_PNG.exists():
-        logo_h = 10.5 * mm
         logo_w = logo_h * (88.2 / 35.0)
         logo_cell = RLImage(str(ABB_LOGO_PNG), width=logo_w, height=logo_h)
     else:
@@ -548,8 +555,8 @@ def generate_inspection_report_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("TOPPADDING", (0, 0), (-1, -1), 3),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 2.2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5 if is_landscape else 2.2),
             ]
         )
     )
@@ -602,7 +609,7 @@ def generate_inspection_report_pdf(
                 ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
                 ("INNERGRID", (0, 0), (-1, -1), 0.55, colors.black),
                 *[("SPAN", (0, r), (11, r)) for r in range(7)],
-                ("SPAN", (0, 7), (2, 11)),
+                ("SPAN", (0, 7), (3, 11)),
                 ("SPAN", (7, 7), (11, 11)),
                 *[("SPAN", (4, r), (5, r)) for r in range(7, 12)],
                 ("VALIGN", (0, 0), (-1, 6), "MIDDLE"),
