@@ -427,25 +427,34 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     ws = wb.active
     assert ws["E1"].value == "INSPECTION REPORT"
     assert "ABB Test Supplier" in str(ws["A4"].value)
-    assert "PO-991" in str(ws["F4"].value)
+    assert "PO-991" in str(ws["H4"].value)
     assert ws["A7"].value == "SR. NO."
     assert ws["B7"].value == "Parameter"
     assert ws["C7"].value == "Specification"
     assert ws["D7"].value == "Tolerance"
-    assert ws["E7"].value == "Checking Method"
-    assert ws["F8"].value == 1 and ws["J8"].value == 5
+    assert ws["D8"].value == "Tol" and ws["E8"].value == "Min" and ws["F8"].value == "Max"
+    assert ws["G7"].value == "Checking Method"
+    assert ws["H8"].value == 1 and ws["L8"].value == 5
     assert ws["B9"].value == "Material Specification"
     assert ws["B10"].value == "Surface Code"
     assert ws["B11"].value == "Surface Treatment"
-    assert ws["F12"].value == "17.05"
-    assert ws["K12"].value == "OK"
-    assert ws["L12"].value == "Verified"
+    assert ws["H12"].value == "17.05"
+    assert ws["M12"].value == "OK"
+    assert ws["N12"].value == "Verified"
 
-    # Check ReportLab PDF contains 12-column headers & no Characteristic Description
+    # Verify Min/Max values computed from Specification and Tolerance in Excel
+    row_15_idx = next(
+        r for r in range(9, 30) if "15" in str(ws.cell(r, 3).value or "") and "±0.1" in str(ws.cell(r, 4).value or "")
+    )
+    assert ws.cell(row_15_idx, 5).value == "14.9 mm"
+    assert ws.cell(row_15_idx, 6).value == "15.1 mm"
+
+    # Check ReportLab PDF contains Tol/Min/Max inside Tolerance & no Characteristic Description
     with pdfplumber.open(str(tmp_path / "inspection_report.pdf")) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-        for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
+        for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Tol", "Min", "Max", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
             assert col in text, f"Missing '{col}' in ABB report PDF"
+        assert "14.9 mm" in text and "15.1 mm" in text
         assert "Characteristic Description" not in text
 
     # Test reset & auto rearrange endpoints
@@ -528,3 +537,89 @@ def test_tolerance_based_checking_method() -> None:
     # Fit-only or blank tolerances fall back to subtype defaults
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="H7") == "Pin Gauge / Vernier Caliper"
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="") == "Vernier Caliper / Micrometer"
+
+
+def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
+    """Verify capsule-framed dimensions become critical Red rhombus balloons while normal ones use Orange circles."""
+    cap_pdf = tmp_path / "capsule_abb.pdf"
+    doc = fitz.open()
+    pg = doc.new_page(width=842, height=1191)
+    sh = pg.new_shape()
+    sh.draw_rect(fitz.Rect(28, 28, 814, 1163))
+    sh.draw_rect(fitz.Rect(48, 48, 794, 1143))
+    # Part geometry
+    sh.draw_rect(fitz.Rect(200, 300, 500, 700))
+
+    # 1. Vertical 90-deg ABB capsule around '25.4' with touching dimension lines
+    sh.draw_rect(fitz.Rect(142, 460, 162, 515), radius=0.5)
+    sh.draw_line(fitz.Point(152, 420), fitz.Point(152, 460))
+    sh.draw_line(fitz.Point(152, 515), fitz.Point(152, 555))
+    sh.finish(color=(0, 0, 0), width=1.0)
+    sh.commit()
+    pg.insert_text(fitz.Point(156, 498), "25.4", fontsize=10, rotate=90)
+
+    # 2. Normal unframed dimension '30' with dimension line
+    sh2 = pg.new_shape()
+    sh2.draw_line(fitz.Point(340, 270), fitz.Point(340, 300))
+    sh2.draw_line(fitz.Point(360, 270), fitz.Point(360, 300))
+    sh2.draw_line(fitz.Point(330, 280), fitz.Point(370, 280))
+    # 3. Sharp rectangle around '40' (NOT a capsule)
+    sh2.draw_rect(fitz.Rect(240, 720, 260, 760))
+    sh2.finish(color=(0, 0, 0), width=1.0)
+    sh2.commit()
+    pg.insert_text(fitz.Point(350, 276), "30", fontsize=10, rotate=90)
+    pg.insert_text(fitz.Point(254, 746), "40", fontsize=10, rotate=90)
+
+    doc.save(str(cap_pdf))
+    doc.close()
+
+    client = TestClient(app)
+    job = _run_upload_job(client, cap_pdf)
+    assert job["current_stage"] == "completed", job.get("error_message")
+
+    dims = [d for d in job["detections"] if d["type"] == "Dim"]
+    cap_dim = next((d for d in dims if "25.4" in d["raw_text"]), None)
+    norm_dim = next((d for d in dims if d["raw_text"].strip() == "30"), None)
+    rect_dim = next((d for d in dims if d["raw_text"].strip() == "40"), None)
+
+    assert cap_dim is not None and cap_dim["is_critical"] is True
+    assert norm_dim is not None and norm_dim["is_critical"] is False
+    if rect_dim is not None:
+        assert rect_dim["is_critical"] is False
+
+    # Verify exported PDF contains Red rhombus drawings for critical and Orange circles for normal
+    exp = client.get(f"/api/jobs/{job['job_id']}/export/ballooned_drawing_portrait")
+    assert exp.status_code == 200
+    out_doc = fitz.open(stream=exp.content, filetype="pdf")
+    drawings = out_doc[0].get_drawings() or []
+    red_rhombuses = [
+        d for d in drawings
+        if d.get("color")
+        and abs(d["color"][0] - 1.0) < 0.02
+        and abs(d["color"][1] - 0.0) < 0.02
+        and (
+            any(it[0] == "qu" for it in d.get("items", []))
+            or sum(1 for it in d.get("items", []) if it[0] == "l") == 4
+        )
+    ]
+    orange_circles = [
+        d for d in drawings
+        if d.get("color") and abs(d["color"][0] - 234.0 / 255.0) < 0.03 and abs(d["color"][1] - 88.0 / 255.0) < 0.03
+        and any(it[0] == "c" for it in d.get("items", []))
+    ]
+    assert len(red_rhombuses) >= 1
+    assert len(orange_circles) >= 1
+    out_doc.close()
+
+
+def test_compute_min_max_limits_all_formats() -> None:
+    """Verify exact Min/Max dimension limits from ±, asymmetric, single-signed, and ISO 2768 tolerances."""
+    from app.core.dimension_detector import compute_min_max_limits
+
+    assert compute_min_max_limits("17 mm", "±0.5 mm", "linear") == ("16.5 mm", "17.5 mm")
+    assert compute_min_max_limits("15.1 mm", "±0.2 mm", "linear") == ("14.9 mm", "15.3 mm")
+    assert compute_min_max_limits("4x Ø10 mm", "+0.05 / -0.02", "diameter") == ("9.98 mm", "10.05 mm")
+    assert compute_min_max_limits("R5 mm", "+0.1 / 0", "radius") == ("5 mm", "5.1 mm")
+    assert compute_min_max_limits("20 mm", "-0.05", "linear") == ("19.95 mm", "20 mm")
+    assert compute_min_max_limits("Slot 6.2 x 24.2 mm", "±0.5 mm", "slot") == ("5.7 x 23.7 mm", "6.7 x 24.7 mm")
+    assert compute_min_max_limits("45°", "±0°30'", "angular", "deg") == ("44°30'", "45°30'")

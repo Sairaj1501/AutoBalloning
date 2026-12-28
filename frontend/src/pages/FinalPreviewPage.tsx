@@ -51,6 +51,50 @@ const ISO2768_OPTIONS = [
   "DIN ISO 2768-mL",
 ];
 
+function computeLiveMinMax(spec: string, tol: string): { min: string; max: string } {
+  const s = (spec || "").trim();
+  const t = (tol || "").trim();
+  if (!s || !t) return { min: "", max: "" };
+  const cleanedSpec = s.replace(/^\s*\d+\s*[x×]\s*/i, "");
+  const mNom = cleanedSpec.match(/(\d+(?:[.,]\d+)?)/);
+  if (!mNom) return { min: "", max: "" };
+  const nom = Number(mNom[1].replace(",", "."));
+  if (!Number.isFinite(nom)) return { min: "", max: "" };
+
+  const unit = s.includes("°") || t.includes("°") ? "°" : " mm";
+  const tClean = t
+    .replace(/\(?\b(?:DIN\s*)?ISO\s*2768[^)]*\)?/gi, "")
+    .replace(/\bmm\b/gi, "")
+    .replace(/[°º]/g, "")
+    .trim();
+
+  const fmt = (n: number) => {
+    const r = Math.round(n * 10000) / 10000;
+    return `${Number.isInteger(r) ? r.toString() : r.toString()}${unit}`;
+  };
+
+  if (tClean.startsWith("±") || tClean.startsWith("+/-") || tClean.startsWith("-/+")) {
+    const v = Math.abs(Number(tClean.replace(/^(?:±|\+\/-|-\/\+)/, "").trim().replace(",", ".")));
+    if (Number.isFinite(v)) return { min: fmt(nom - v), max: fmt(nom + v) };
+  }
+  const mAsym = tClean.match(/^([+-]?\s*\d+(?:[.,]\d+)?)\s*\/\s*([+-]?\s*\d+(?:[.,]\d+)?)$/);
+  if (mAsym) {
+    const d1 = Number(mAsym[1].replace(/\s+/g, "").replace(",", "."));
+    const d2 = Number(mAsym[2].replace(/\s+/g, "").replace(",", "."));
+    if (Number.isFinite(d1) && Number.isFinite(d2)) {
+      return { min: fmt(nom + Math.min(d1, d2)), max: fmt(nom + Math.max(d1, d2)) };
+    }
+  }
+  const mSingle = tClean.match(/^([+-]\s*\d+(?:[.,]\d+)?)$/);
+  if (mSingle) {
+    const d = Number(mSingle[1].replace(/\s+/g, "").replace(",", "."));
+    if (Number.isFinite(d)) {
+      return { min: fmt(nom + Math.min(0, d)), max: fmt(nom + Math.max(0, d)) };
+    }
+  }
+  return { min: "", max: "" };
+}
+
 export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUpdated }) => {
   const [pageNumber, setPageNumber] = useState(1);
   const [pageCount, setPageCount] = useState(1);
@@ -113,7 +157,16 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     val: string
   ) => {
     setRowDrafts((prev) =>
-      prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row))
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const nextRow = { ...row, [field]: val };
+        if (field === "tolerance" || field === "specification") {
+          const { min, max } = computeLiveMinMax(nextRow.specification, nextRow.tolerance);
+          nextRow.min_limit = min;
+          nextRow.max_limit = max;
+        }
+        return nextRow;
+      })
     );
     setRowsDirty(true);
   };
@@ -527,13 +580,16 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                   <th rowSpan={2}>SR. NO.</th>
                   <th rowSpan={2}>Parameter</th>
                   <th rowSpan={2}>Specification</th>
-                  <th rowSpan={2}>Tolerance</th>
+                  <th colSpan={3} style={{ textAlign: "center" }}>Tolerance</th>
                   <th rowSpan={2}>Checking Method</th>
                   <th colSpan={5} style={{ textAlign: "center" }}>Actual Dimension</th>
                   <th rowSpan={2}>Supplier Remark</th>
                   <th rowSpan={2}>ABB Remark</th>
                 </tr>
                 <tr>
+                  <th style={{ textAlign: "center" }}>Tol</th>
+                  <th style={{ textAlign: "center" }}>Min</th>
+                  <th style={{ textAlign: "center" }}>Max</th>
                   <th style={{ textAlign: "center" }}>1</th>
                   <th style={{ textAlign: "center" }}>2</th>
                   <th style={{ textAlign: "center" }}>3</th>
@@ -543,9 +599,14 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
               </thead>
               <tbody>
                 {rowDrafts.map((r, idx) => (
-                  <tr key={`${r.sr_no}-${idx}`}>
+                  <tr
+                    key={`${r.sr_no}-${idx}`}
+                    style={r.is_critical ? { background: "#fff5f5" } : undefined}
+                  >
                     <td style={{ textAlign: "center" }}>
-                      <strong style={{ color: "var(--abb-red)" }}>{r.sr_no}</strong>
+                      <strong style={{ color: r.is_critical ? "var(--abb-red)" : "var(--balloon-orange)" }}>
+                        {r.is_critical ? `◆ ${r.sr_no}` : r.sr_no}
+                      </strong>
                     </td>
                     <td>
                       {editReportMode ? (
@@ -575,13 +636,19 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                       {editReportMode ? (
                         <input
                           className="input-inline"
-                          style={{ minWidth: 110 }}
+                          style={{ minWidth: 100 }}
                           value={r.tolerance}
                           onChange={(e) => handleCellChange(idx, "tolerance", e.target.value)}
                         />
                       ) : (
                         r.tolerance
                       )}
+                    </td>
+                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                      {r.min_limit || "—"}
+                    </td>
+                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                      {r.max_limit || "—"}
                     </td>
                     <td>
                       {editReportMode ? (

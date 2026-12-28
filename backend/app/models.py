@@ -136,6 +136,7 @@ class DetectionItem(BaseModel):
     source_history: List[str] = Field(default_factory=list)
     linked_dim_id: Optional[str] = None
     manual_modified: bool = False
+    is_critical: bool = False
     notes: str = ""
 
 
@@ -170,6 +171,8 @@ class ReportRow(BaseModel):
     parameter: str = ""
     specification: str = ""
     tolerance: str = ""
+    min_limit: str = ""
+    max_limit: str = ""
     checking_method: str = ""
     actual_dim_1: str = ""
     actual_dim_2: str = ""
@@ -182,6 +185,7 @@ class ReportRow(BaseModel):
     detection_id: str = ""
     zone: str = ""
     category: str = ""
+    is_critical: bool = False
 
 
 class ValidationSummary(BaseModel):
@@ -252,6 +256,7 @@ class DetectionCreateRequest(BaseModel):
     bbox: BBox
     balloon_pos: Optional[List[float]] = None
     angle: float = 0.0
+    is_critical: bool = False
 
 
 class DetectionUpdateRequest(BaseModel):
@@ -272,4 +277,5 @@ class DetectionUpdateRequest(BaseModel):
     balloon_pos: Optional[List[float]] = None
     manual_modified: Optional[bool] = None
     status: Optional[DetectionStatus] = None
+    is_critical: Optional[bool] = None
     notes: Optional[str] = None

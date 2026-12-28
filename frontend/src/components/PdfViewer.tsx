@@ -307,7 +307,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                   y1={(cy + uy * r) * scale}
                   x2={(nx - ux * 2.5) * scale}
                   y2={(ny - uy * 2.5) * scale}
-                  stroke="#FF000F"
+                  stroke={det.is_critical ? "#FF000F" : "#EA580C"}
                   strokeWidth={1.25}
                 />
               );
@@ -336,6 +336,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <React.Fragment key={det.id}>
               <div
                 className={`det-overlay ${isSelected ? "selected" : ""} ${
+                  det.is_critical ? "critical" : ""
+                } ${
                   det.status === "needs_verification" ? "warn" : ""
                 }`}
                 style={{ left, top, width, height }}
@@ -348,6 +350,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               {showBalloons && activePos && activePos.length === 2 && (
                 <div
                   className={`balloon-pin ${isSelected ? "selected" : ""} ${
+                    det.is_critical ? "critical" : ""
+                  } ${
                     collisionMsg ? "collision" : ""
                   } ${det.manual_modified ? "manual-moved" : ""}`}
                   style={{
@@ -357,7 +361,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                   title={
                     collisionMsg
                       ? `Collision Warning (#${det.balloon_no}): ${collisionMsg}`
-                      : `Drag to reposition balloon #${det.balloon_no}`
+                      : `Drag to reposition ${det.is_critical ? "critical rhombus " : ""}balloon #${det.balloon_no}`
                   }
                   onPointerDown={(ev) => {
                     if (addMode) return;
@@ -379,7 +383,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     });
                   }}
                 >
-                  {det.balloon_no || "?"}
+                  <span>{det.balloon_no || "?"}</span>
                 </div>
               )}
             </React.Fragment>

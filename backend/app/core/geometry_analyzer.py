@@ -41,6 +41,7 @@ class PageGeometryContext:
     small_circles: List[Tuple[float, float, float]] = field(default_factory=list)
     gdt_frame_boxes: List[BBox] = field(default_factory=list)
     roughness_symbols: List[BBox] = field(default_factory=list)
+    capsule_boxes: List[BBox] = field(default_factory=list)
     general_tol_table_count: int = 0
 
     def is_inside_active_frame(self, bbox: BBox) -> bool:
@@ -202,6 +203,33 @@ class PageGeometryContext:
                 return True
         return False
 
+    def is_inside_capsule(self, bbox: BBox) -> bool:
+        """Return True when bbox is enclosed inside a CAD capsule/stadium critical-dimension frame."""
+        if not self.capsule_boxes:
+            return False
+        b_area = max(1.0, bbox.width * bbox.height)
+        for cb in self.capsule_boxes:
+            # Capsule must be a dimension-sized frame, not a large part contour
+            if min(cb.width, cb.height) > 38.0 or max(cb.width, cb.height) > 135.0:
+                continue
+            if cb.width > bbox.width + 42.0 or cb.height > bbox.height + 42.0:
+                continue
+            # Full containment (with small padding) or >= 45% overlap around span center
+            ix0, iy0 = max(cb.x0, bbox.x0), max(cb.y0, bbox.y0)
+            ix1, iy1 = min(cb.x1, bbox.x1), min(cb.y1, bbox.y1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            inter = (ix1 - ix0) * (iy1 - iy0)
+            contained = (
+                cb.x0 - 2.5 <= bbox.x0
+                and cb.x1 + 2.5 >= bbox.x1
+                and cb.y0 - 2.5 <= bbox.y0
+                and cb.y1 + 2.5 >= bbox.y1
+            )
+            if contained or (inter / b_area >= 0.45 and cb.x0 - 4.0 <= bbox.cx <= cb.x1 + 4.0 and cb.y0 - 4.0 <= bbox.cy <= cb.y1 + 4.0):
+                return True
+        return False
+
     def get_zone(self, bbox: BBox) -> str:
         """Map coordinate inside inner_frame to ABB grid zone (e.g., A1..H12 or A1..F8)."""
         fx0 = self.inner_frame.x0 if self.inner_frame else 0.0
@@ -247,6 +275,69 @@ def _detect_frames_via_opencv(page: fitz.Page, pw: float, ph: float) -> List[BBo
     return frames
 
 
+def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
+    """Detect closed capsule/stadium outlines (critical inspection dimension frames) via inner hole contours."""
+    dpi = 180
+    scale = dpi / 72.0
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if pix.n >= 3 else img
+    _, bw = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
+    contours, hierarchy = cv2.findContours(bw, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return []
+
+    capsules: List[BBox] = []
+    for idx, c in enumerate(contours):
+        # Inner hole contours are immune to external dimension lines touching the capsule outside
+        if hierarchy[0][idx][3] == -1:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        pw_pt, ph_pt = w / scale, h / scale
+        if not (7.0 <= min(pw_pt, ph_pt) <= 38.0 and 11.0 <= max(pw_pt, ph_pt) <= 135.0):
+            continue
+        if len(c) < 6:
+            continue
+
+        rect_min = cv2.minAreaRect(c)
+        rw_px, rh_px = rect_min[1]
+        if rw_px < 1.0 or rh_px < 1.0:
+            continue
+        short_px, long_px = min(rw_px, rh_px), max(rw_px, rh_px)
+        if long_px / short_px < 1.20:
+            continue
+
+        cnt_area = cv2.contourArea(c)
+        hull = cv2.convexHull(c)
+        hull_area = cv2.contourArea(hull)
+        if hull_area <= 1.0 or (cnt_area / hull_area) < 0.88:
+            continue
+
+        extent = hull_area / max(1.0, rw_px * rh_px)
+        if not (0.68 <= extent <= 0.955):
+            continue
+
+        # Check all 4 corners of the minimum-area bounding box: capsules curve inward away from all 4 corners
+        box_pts = cv2.boxPoints(rect_min).astype(np.float32)
+        c_pts = c.reshape(-1, 2).astype(np.float32)
+        min_corner_ratio = min(
+            float(np.min(np.linalg.norm(c_pts - corner, axis=1))) / short_px
+            for corner in box_pts
+        )
+        if min_corner_ratio < 0.085:
+            continue
+
+        capsules.append(
+            BBox(
+                x0=round(x / scale, 2),
+                y0=round(y / scale, 2),
+                x1=round((x + w) / scale, 2),
+                y1=round((y + h) / scale, 2),
+            )
+        )
+    return capsules
+
+
 def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]) -> PageGeometryContext:
     """Detect frames, ABB template exclusion regions, arrowheads, GD&T frames, and ROI segments."""
     doc = fitz.open(pdf_path)
@@ -264,6 +355,7 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
         big_frame_rects: List[BBox] = []
         structural_rects: List[BBox] = []
         candidate_gdt_rects: List[BBox] = []
+        candidate_capsules: List[BBox] = []
 
         for d in page.get_drawings() or []:
             d_rect = d.get("rect")
@@ -291,6 +383,15 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
                 # 3. Arrowhead triangles (small filled or closed triangular paths, 2..12 pt)
                 elif 2.0 <= max(rw, rh) <= 13.0 and 0.8 <= min(rw, rh) <= 8.0 and (d.get("fill") is not None or len(items) in (3, 4)):
                     ctx.arrowheads.append((bb.cx, bb.cy))
+                # 3b. Single-path capsule / stadium critical-dimension frame (hollow curved loop)
+                elif (
+                    d.get("fill") is None
+                    and 7.0 <= min(rw, rh) <= 38.0
+                    and 11.0 <= max(rw, rh) <= 135.0
+                    and (max(rw, rh) / max(1.0, min(rw, rh))) >= 1.20
+                    and (any(it[0] in ("c", "qu") for it in items) or len(items) >= 8)
+                ):
+                    candidate_capsules.append(bb)
                 # 4. Small GD&T feature-control frame rectangles
                 elif (10.0 <= rw <= 32.0 and 16.0 <= rh <= 95.0) or (16.0 <= rw <= 95.0 and 10.0 <= rh <= 32.0):
                     candidate_gdt_rects.append(bb)
@@ -380,6 +481,17 @@ def analyze_page_geometry(pdf_path: str, page_number: int, spans: List[TextSpan]
         for gr in candidate_gdt_rects:
             if not ctx.is_in_excluded_zone(gr):
                 ctx.gdt_frame_boxes.append(gr)
+
+        # Merge vector single-path capsules + OpenCV hole-contour capsules (handles split CAD strokes & scanned PDFs)
+        all_capsule_cands = candidate_capsules + _detect_capsules_via_opencv(page)
+        for cb in all_capsule_cands:
+            if ctx.is_in_excluded_zone(cb):
+                continue
+            if not any(
+                abs(ex.x0 - cb.x0) < 4.0 and abs(ex.y0 - cb.y0) < 4.0 and abs(ex.x1 - cb.x1) < 4.0 and abs(ex.y1 - cb.y1) < 4.0
+                for ex in ctx.capsule_boxes
+            ):
+                ctx.capsule_boxes.append(cb)
 
         for seg in ctx.line_segments:
             mid = BBox(

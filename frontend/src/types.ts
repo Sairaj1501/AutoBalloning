@@ -65,6 +65,7 @@ export interface DetectionItem {
   status: DetectionStatus;
   source: string;
   manual_modified?: boolean;
+  is_critical?: boolean;
   notes: string;
 }
 
@@ -99,6 +100,8 @@ export interface ReportRow {
   parameter: string;
   specification: string;
   tolerance: string;
+  min_limit?: string;
+  max_limit?: string;
   checking_method: string;
   actual_dim_1: string;
   actual_dim_2: string;
@@ -110,6 +113,7 @@ export interface ReportRow {
   detection_id?: string;
   zone?: string;
   category?: string;
+  is_critical?: boolean;
 }
 
 export interface ValidationSummary {

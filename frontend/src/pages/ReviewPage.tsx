@@ -55,6 +55,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
     raw_text: "",
     tolerance: "",
     zone: "",
+    is_critical: false,
   });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<Partial<DetectionItem>>({});
@@ -222,10 +223,11 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
         tolerance: newForm.tolerance || "",
         zone: newForm.zone || "",
         bbox: pendingBox.bbox,
+        is_critical: newForm.is_critical,
       });
       setPendingBox(null);
       setAddMode(false);
-      setNewForm({ type: "Dim", subtype: "linear", raw_text: "", tolerance: "", zone: "" });
+      setNewForm({ type: "Dim", subtype: "linear", raw_text: "", tolerance: "", zone: "", is_critical: false });
       onJobUpdated(updated);
     } finally {
       setBusy(false);
@@ -395,6 +397,14 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                 value={newForm.tolerance}
                 onChange={(e) => setNewForm({ ...newForm, tolerance: e.target.value })}
               />
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, fontWeight: 600, color: "var(--abb-red)" }}>
+                <input
+                  type="checkbox"
+                  checked={newForm.is_critical}
+                  onChange={(e) => setNewForm({ ...newForm, is_critical: e.target.checked })}
+                />
+                Critical (Rhombus)
+              </label>
               <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>
                 Save
               </button>
@@ -514,7 +524,9 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             onChange={(e) => setEditDraft({ ...editDraft, balloon_no: e.target.value })}
                           />
                         ) : (
-                          <strong style={{ color: "var(--abb-red)" }}>{det.balloon_no || "?"}</strong>
+                          <strong style={{ color: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)" }}>
+                            {det.is_critical ? `◆ ${det.balloon_no || "?"}` : det.balloon_no || "?"}
+                          </strong>
                         )}
                       </td>
                       <td>
@@ -553,7 +565,14 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             onChange={(e) => setEditDraft({ ...editDraft, tolerance: e.target.value })}
                           />
                         ) : (
-                          <span style={{ fontSize: 12 }}>{det.tolerance || "—"}</span>
+                          <div style={{ fontSize: 12 }}>
+                            <div>{det.tolerance || "—"}</div>
+                            {(det.min_limit || det.max_limit) && (
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                Min: {det.min_limit || "—"} | Max: {det.max_limit || "—"}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td>
@@ -570,17 +589,46 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                         )}
                       </td>
                       <td>
-                        <span
-                          className={`badge ${
-                            det.status === "confirmed"
-                              ? "badge-green"
-                              : det.status === "needs_verification"
-                              ? "badge-amber"
-                              : "badge-gray"
-                          }`}
-                        >
-                          {det.status}
-                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                          <span
+                            className={`badge ${
+                              det.status === "confirmed"
+                                ? "badge-green"
+                                : det.status === "needs_verification"
+                                ? "badge-amber"
+                                : "badge-gray"
+                            }`}
+                          >
+                            {det.status}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{
+                              padding: "1px 6px",
+                              fontSize: 11,
+                              borderColor: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)",
+                              color: det.is_critical ? "var(--abb-red)" : "var(--balloon-orange)",
+                              background: det.is_critical ? "var(--abb-red-tint)" : "#fff7ed",
+                            }}
+                            title="Toggle Critical (Red Rhombus) vs Normal (Orange Circle)"
+                            disabled={busy}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setBusy(true);
+                              try {
+                                const updated = await updateDetection(job.job_id, det.id, {
+                                  is_critical: !det.is_critical,
+                                });
+                                onJobUpdated(updated);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            {det.is_critical ? "◆ Critical" : "● Normal"}
+                          </button>
+                        </div>
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         <div style={{ display: "flex", gap: 4 }}>

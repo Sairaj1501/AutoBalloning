@@ -9,7 +9,9 @@ from .geometry_analyzer import PageGeometryContext
 from .text_extractor import TextSpan
 
 BALLOON_RADIUS = 7.2
-DIM_COLOR = (1.0, 0.0, 15.0 / 255.0)  # Official ABB Red (#FF000F)
+NORMAL_BALLOON_COLOR = (234.0 / 255.0, 88.0 / 255.0, 12.0 / 255.0)  # Vivid Orange (#EA580C)
+CRITICAL_BALLOON_COLOR = (1.0, 0.0, 15.0 / 255.0)  # Official ABB Red (#FF000F)
+DIM_COLOR = NORMAL_BALLOON_COLOR
 
 
 def _balloon_radius(it: DetectionItem) -> float:
@@ -19,6 +21,8 @@ def _balloon_radius(it: DetectionItem) -> float:
         r += 1.4
     elif len(label) >= 4:
         r += 2.2
+    if it.is_critical:
+        r *= 1.32
     return r
 
 
@@ -283,7 +287,7 @@ def render_balloons_onto_pdf(
     output_pdf_path: str,
     detections: List[DetectionItem],
 ) -> None:
-    """Overlay unified vector circular balloons (#FF000F), short leader lines, and 90-deg centered integer labels."""
+    """Overlay vector balloons (Orange circles for normal, Red rhombuses for critical capsule dimensions) & 90-deg labels."""
     helv_font = fitz.Font("helv")
     doc = fitz.open(input_pdf_path)
     try:
@@ -297,25 +301,38 @@ def render_balloons_onto_pdf(
             page = doc[pnum - 1]
             shape = page.new_shape()
 
-            # 1. Draw leader lines first (behind circular balloons) when offset
+            # 1. Draw leader lines first (behind balloons) when offset
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
                 r = _balloon_radius(it)
+                col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
                 lseg = _leader_segment(cx, cy, r, it.bbox)
                 if lseg is not None:
                     shape.draw_line(fitz.Point(lseg[0], lseg[1]), fitz.Point(lseg[2], lseg[3]))
-                    shape.finish(color=DIM_COLOR, width=0.75)
+                    shape.finish(color=col, width=0.75)
 
-            # 2. Draw circular balloons for every numbered characteristic
+            # 2. Draw circular (normal/orange) or rhombus (critical/red) balloons
             for it in items:
                 if not it.balloon_no or not it.balloon_pos or len(it.balloon_pos) != 2:
                     continue
                 cx, cy = it.balloon_pos
                 r = _balloon_radius(it)
-                shape.draw_circle(fitz.Point(cx, cy), r)
-                shape.finish(color=DIM_COLOR, fill=(1.0, 1.0, 1.0), width=1.15)
+                col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
+                if it.is_critical:
+                    pts = [
+                        fitz.Point(cx, cy - r),
+                        fitz.Point(cx + r, cy),
+                        fitz.Point(cx, cy + r),
+                        fitz.Point(cx - r, cy),
+                        fitz.Point(cx, cy - r),
+                    ]
+                    shape.draw_polyline(pts)
+                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.25, closePath=True)
+                else:
+                    shape.draw_circle(fitz.Point(cx, cy), r)
+                    shape.finish(color=col, fill=(1.0, 1.0, 1.0), width=1.15)
 
             shape.commit(overlay=True)
 
@@ -327,8 +344,10 @@ def render_balloons_onto_pdf(
                 cx, cy = it.balloon_pos
                 label = it.balloon_no or "?"
                 r = _balloon_radius(it)
+                inner_r = (r / 1.32) if it.is_critical else r
+                col = CRITICAL_BALLOON_COLOR if it.is_critical else NORMAL_BALLOON_COLOR
                 base_fs = 7.0 if len(label) <= 2 else (5.8 if len(label) == 3 else 5.0)
-                max_w = r * 1.56
+                max_w = inner_r * 1.50
                 tw = helv_font.text_length(label, fontsize=base_fs)
                 font_size = base_fs * (max_w / tw) if tw > max_w else base_fs
                 tw = helv_font.text_length(label, fontsize=font_size)
@@ -338,7 +357,7 @@ def render_balloons_onto_pdf(
                     label,
                     fontsize=font_size,
                     fontname="helv",
-                    color=DIM_COLOR,
+                    color=col,
                     morph=(fitz.Point(cx, cy), label_rot_matrix),
                 )
 

@@ -2,6 +2,7 @@
   --abb-red: #ff000f;
   --abb-red-dark: #d4000c;
   --abb-red-tint: #fff5f5;
+  --balloon-orange: #ea580c;
   --abb-black: #111317;
   --abb-charcoal: #1f2328;
   --abb-slate: #32373f;
@@ -393,10 +394,15 @@ tr.selected-row {
 
 .det-overlay {
   position: absolute;
-  border: 1.5px solid rgba(255, 0, 15, 0.78);
-  background: rgba(255, 0, 15, 0.08);
+  border: 1.5px solid rgba(234, 88, 12, 0.78);
+  background: rgba(234, 88, 12, 0.08);
   cursor: pointer;
   border-radius: 2px;
+}
+
+.det-overlay.critical {
+  border-color: rgba(255, 0, 15, 0.85);
+  background: rgba(255, 0, 15, 0.10);
 }
 
 .det-overlay.tol {
@@ -413,9 +419,14 @@ tr.selected-row {
 .det-overlay.selected {
   border-width: 2.5px;
   border-color: var(--abb-black);
+  background: rgba(234, 88, 12, 0.22);
+  box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.28);
+  z-index: 5;
+}
+
+.det-overlay.critical.selected {
   background: rgba(255, 0, 15, 0.22);
   box-shadow: 0 0 0 3px rgba(255, 0, 15, 0.28);
-  z-index: 5;
 }
 
 .balloon-pin {
@@ -425,8 +436,8 @@ tr.selected-row {
   height: 20px;
   border-radius: 50%;
   background: #ffffff;
-  border: 2px solid var(--abb-red);
-  color: var(--abb-red);
+  border: 2px solid var(--balloon-orange);
+  color: var(--balloon-orange);
   font-size: 10px;
   font-weight: 700;
   display: flex;
@@ -444,9 +455,27 @@ tr.selected-row {
 
 .balloon-pin.selected {
   transform: translate(-50%, -50%) scale(1.22);
-  background: var(--abb-red);
+  background: var(--balloon-orange);
   color: #ffffff;
   z-index: 7;
+}
+
+.balloon-pin.critical {
+  border-radius: 2px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  border-color: var(--abb-red);
+  color: var(--abb-red);
+}
+
+.balloon-pin.critical > span {
+  display: inline-block;
+  transform: rotate(-45deg);
+}
+
+.balloon-pin.critical.selected {
+  transform: translate(-50%, -50%) rotate(45deg) scale(1.22);
+  background: var(--abb-red);
+  color: #ffffff;
 }
 
 .balloon-pin.collision {
@@ -468,8 +497,8 @@ tr.selected-row {
 
 .drag-box {
   position: absolute;
-  border: 2px dashed var(--abb-red);
-  background: rgba(255, 0, 15, 0.14);
+  border: 2px dashed var(--balloon-orange);
+  background: rgba(234, 88, 12, 0.14);
   pointer-events: none;
 }
 

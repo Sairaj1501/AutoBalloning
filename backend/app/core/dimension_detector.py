@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import List, Optional, Set, Tuple
 
 from ..models import BBox, CandidateAuditRecord, DetectionItem, DetectionStatus, DetectionType
@@ -49,43 +50,116 @@ RE_PAREN_DIM = re.compile(r"^\((\d+(?:[.,]\d+)?)\)$")
 RE_PURE_NUMBER = re.compile(r"^(\d+(?:[.,]\d+)?)$")
 
 
+def _fmt_dec(val: Decimal) -> str:
+    q = val.quantize(Decimal("0.0001"))
+    s = format(q, "f").rstrip("0").rstrip(".")
+    return s if s and s != "-0" else "0"
+
+
 def _parse_tol_limits(nominal_str: str, tol_str: str, unit_suffix: str = " mm") -> Tuple[str, str]:
     try:
-        nom = float(nominal_str.replace(",", "."))
-    except ValueError:
+        nom = Decimal(nominal_str.strip().replace(",", "."))
+    except (InvalidOperation, ValueError):
         return "", ""
 
     t = tol_str.strip()
+    if not t:
+        return "", ""
+
     m_dm = re.match(r"^±\s*(\d+)\s*[°º]\s*(\d+)\s*['′]$", t)
     if m_dm:
         deg_off = int(m_dm.group(1)) + int(m_dm.group(2)) / 60.0
-        lo = nom - deg_off
-        hi = nom + deg_off
+        nom_f = float(nom)
+        lo = nom_f - deg_off
+        hi = nom_f + deg_off
         def fmt_dm(v: float) -> str:
-            d = int(v)
-            m = int(round((v - d) * 60))
+            sign = "-" if v < 0 else ""
+            av = abs(v)
+            d = int(av)
+            m = int(round((av - d) * 60))
             if m == 60:
                 d += 1
                 m = 0
-            return f"{d}°{m:02d}'" if m else f"{d}°"
+            return f"{sign}{d}°{m:02d}'" if m else f"{sign}{d}°"
         return fmt_dm(lo), fmt_dm(hi)
 
-    t_clean = t.replace("°", "").replace("º", "").strip()
-    if t_clean.startswith("±"):
+    t_clean = re.sub(r"\(?\b(?:DIN\s*)?ISO\s*2768[^)]*\)?", "", t, flags=re.IGNORECASE)
+    t_clean = re.sub(r"\bmm\b", "", t_clean, flags=re.IGNORECASE)
+    t_clean = t_clean.replace("°", "").replace("º", "").strip()
+
+    if t_clean.startswith("±") or t_clean.startswith("+/-") or t_clean.startswith("-/+"):
+        num_part = re.sub(r"^(?:±|\+/-|-/\+)", "", t_clean).strip().replace(",", ".")
         try:
-            val = float(t_clean[1:].strip().replace(",", "."))
-            return f"{round(nom - val, 4):g}{unit_suffix}", f"{round(nom + val, 4):g}{unit_suffix}"
-        except ValueError:
+            val = abs(Decimal(num_part))
+            return f"{_fmt_dec(nom - val)}{unit_suffix}", f"{_fmt_dec(nom + val)}{unit_suffix}"
+        except (InvalidOperation, ValueError):
             return "", ""
 
-    m_asym = re.match(r"^([+-]\d+(?:[.,]\d+)?)\s*/\s*([+-]\d+(?:[.,]\d+)?)$", t_clean)
+    m_asym = re.match(r"^([+-]?\s*\d+(?:[.,]\d+)?)\s*/\s*([+-]?\s*\d+(?:[.,]\d+)?)$", t_clean)
     if m_asym:
-        d1 = float(m_asym.group(1).replace(",", "."))
-        d2 = float(m_asym.group(2).replace(",", "."))
-        lo, hi = min(d1, d2), max(d1, d2)
-        return f"{round(nom + lo, 4):g}{unit_suffix}", f"{round(nom + hi, 4):g}{unit_suffix}"
+        try:
+            d1 = Decimal(m_asym.group(1).replace(" ", "").replace(",", "."))
+            d2 = Decimal(m_asym.group(2).replace(" ", "").replace(",", "."))
+            lo, hi = min(d1, d2), max(d1, d2)
+            return f"{_fmt_dec(nom + lo)}{unit_suffix}", f"{_fmt_dec(nom + hi)}{unit_suffix}"
+        except (InvalidOperation, ValueError):
+            return "", ""
+
+    m_single_signed = re.match(r"^([+-]\s*\d+(?:[.,]\d+)?)$", t_clean)
+    if m_single_signed:
+        try:
+            d = Decimal(m_single_signed.group(1).replace(" ", "").replace(",", "."))
+            lo, hi = min(Decimal("0"), d), max(Decimal("0"), d)
+            return f"{_fmt_dec(nom + lo)}{unit_suffix}", f"{_fmt_dec(nom + hi)}{unit_suffix}"
+        except (InvalidOperation, ValueError):
+            return "", ""
 
     return "", ""
+
+
+def compute_min_max_limits(
+    specification: str,
+    tolerance: str,
+    subtype: str = "",
+    unit: str = "mm",
+) -> Tuple[str, str]:
+    """Compute exact (min_limit, max_limit) from specification/nominal and tolerance."""
+    spec = (specification or "").strip()
+    tol = (tolerance or "").strip()
+    sub = (subtype or "").lower()
+    if not spec or not tol:
+        return "", ""
+    if sub in (
+        "thread",
+        "material",
+        "surface_code",
+        "natural_surface_code",
+        "surface_treatment",
+        "natural_surface",
+        "note",
+        "gdt",
+        "roughness",
+        "surface_finish",
+        "reference",
+    ):
+        return "", ""
+
+    unit_suffix = "°" if (unit == "deg" or "°" in spec or "°" in tol) else " mm"
+
+    if sub == "slot":
+        m_slot = re.search(r"(\d+(?:[.,]\d+)?)\s*[x×]\s*(\d+(?:[.,]\d+)?)", spec, re.IGNORECASE)
+        if m_slot:
+            min1, max1 = _parse_tol_limits(m_slot.group(1), tol, unit_suffix="")
+            min2, max2 = _parse_tol_limits(m_slot.group(2), tol, unit_suffix="")
+            if min1 and min2:
+                return f"{min1} x {min2}{unit_suffix}", f"{max1} x {max2}{unit_suffix}"
+
+    # Strip leading quantity multiplier like '4x ' or '2× ' before extracting nominal value
+    cleaned_spec = re.sub(r"^\s*\d+\s*[x×]\s*", "", spec, flags=re.IGNORECASE)
+    m_num = re.search(r"(\d+(?:[.,]\d+)?)", cleaned_spec)
+    if not m_num:
+        return "", ""
+    return _parse_tol_limits(m_num.group(1), tol, unit_suffix=unit_suffix)
 
 
 def _numeric_signature(nominal: str) -> str:
@@ -150,6 +224,7 @@ def deduplicate_detections_with_audit(
                         break
 
         if matched_parent is not None:
+            matched_parent.is_critical = matched_parent.is_critical or cand.is_critical
             for src in ([cand.source] + cand.source_history):
                 if src and src not in matched_parent.source_history:
                     matched_parent.source_history.append(src)
@@ -722,8 +797,8 @@ def detect_dimensions_with_audit(
             if iso_tol:
                 tol = iso_tol
                 applicable_gen_tol = iso_tol
-                if nominal_num is not None and subtype in ("linear", "diameter", "radius", "chamfer"):
-                    min_lim, max_lim = _parse_tol_limits(f"{nominal_num:g}", iso_tol.replace(" mm", ""), unit_suffix=" mm")
+                if nominal_num is not None and subtype in ("linear", "diameter", "radius", "chamfer", "depth", "slot"):
+                    min_lim, max_lim = compute_min_max_limits(nominal, iso_tol, subtype=subtype or "linear", unit=unit)
 
         dim_id = str(uuid.uuid4())[:8]
         item = DetectionItem(
@@ -750,6 +825,7 @@ def detect_dimensions_with_audit(
             status=status,
             source=sp.source,
             source_history=[sp.source],
+            is_critical=ctx.is_inside_capsule(sp.bbox),
             notes=uncertain_note,
         )
         detections.append(item)

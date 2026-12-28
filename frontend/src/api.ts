@@ -47,6 +47,7 @@ export async function addDetection(
     bbox: { x0: number; y0: number; x1: number; y1: number };
     balloon_pos?: number[];
     angle?: number;
+    is_critical?: boolean;
   }
 ): Promise<JobRecord> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}/detections`, {

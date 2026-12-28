@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 
+from .core.dimension_detector import compute_min_max_limits
 from .core.engineering_notes_detector import default_checking_method
 from .core.exporter import build_combined_pdf, export_pdfs
 from .core.iso2768 import lookup_iso2768_t2_tolerance, lookup_iso2768_tolerance, parse_iso2768_designation
@@ -198,6 +199,12 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
         else f"{payload.subtype.title()} Dimension"
     )
     chk_val = payload.checking_method or default_checking_method(payload.subtype, payload.type, tolerance=payload.tolerance)
+    min_lim = payload.min_limit
+    max_lim = payload.max_limit
+    if (not min_lim or not max_lim) and payload.tolerance and payload.type == DetectionType.DIMENSION:
+        c_min, c_max = compute_min_max_limits(spec_val, payload.tolerance, payload.subtype)
+        min_lim = min_lim or c_min
+        max_lim = max_lim or c_max
 
     new_item = DetectionItem(
         id=str(uuid.uuid4())[:8],
@@ -211,8 +218,8 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
         raw_text=payload.raw_text,
         nominal=payload.nominal or payload.raw_text,
         tolerance=payload.tolerance,
-        min_limit=payload.min_limit,
-        max_limit=payload.max_limit,
+        min_limit=min_lim,
+        max_limit=max_lim,
         classification=payload.classification,
         zone=payload.zone,
         bbox=payload.bbox,
@@ -222,6 +229,7 @@ def add_detection(job_id: str, payload: DetectionCreateRequest) -> JobRecord:
         status=DetectionStatus.MANUAL,
         source="manual",
         manual_modified=bool(payload.balloon_pos),
+        is_critical=bool(payload.is_critical),
     )
     job.detections.append(new_item)
     upload_path = get_upload_path(job_id, job.filename)
@@ -247,6 +255,14 @@ def update_detection(job_id: str, det_id: str, payload: DetectionUpdateRequest) 
         target.specification = target.nominal
     if "tolerance" in data and "checking_method" not in data:
         target.checking_method = default_checking_method(target.subtype, target.type, tolerance=target.tolerance)
+    if ("tolerance" in data or "specification" in data or "nominal" in data) and "min_limit" not in data and "max_limit" not in data:
+        if target.type == DetectionType.DIMENSION:
+            target.min_limit, target.max_limit = compute_min_max_limits(
+                target.specification or target.nominal,
+                target.tolerance,
+                target.subtype,
+                target.unit,
+            )
     if "balloon_pos" in data:
         target.manual_modified = True
     if "status" not in data:
@@ -357,6 +373,15 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
                 target.specification = r.specification
                 target.nominal = r.specification
             target.tolerance = r.tolerance
+            if target.type == DetectionType.DIMENSION:
+                c_min, c_max = compute_min_max_limits(
+                    target.specification or target.nominal,
+                    target.tolerance,
+                    target.subtype,
+                    target.unit,
+                )
+                target.min_limit, target.max_limit = c_min, c_max
+                r.min_limit, r.max_limit = c_min, c_max
             if tol_changed and chk_unchanged:
                 updated_chk = default_checking_method(target.subtype, target.type, tolerance=r.tolerance)
                 target.checking_method = updated_chk
@@ -408,6 +433,12 @@ def apply_iso2768_class(job_id: str, payload: dict) -> JobRecord:
                 d.tolerance = iso_tol
                 d.applicable_general_tolerance = iso_tol
                 d.checking_method = default_checking_method(d.subtype, d.type, tolerance=iso_tol)
+                d.min_limit, d.max_limit = compute_min_max_limits(
+                    d.specification or d.nominal,
+                    iso_tol,
+                    d.subtype,
+                    d.unit,
+                )
         elif d.type == DetectionType.GDT and geom_cls and not any(ch.isdigit() for ch in d.raw_text):
             t2_tol = lookup_iso2768_t2_tolerance(d.specification or d.raw_text, geom_cls)
             if t2_tol:
