@@ -6,11 +6,12 @@ import uuid
 from pathlib import Path
 from typing import List
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+mimetypes.init()
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
 
@@ -22,6 +23,7 @@ from .core.pipeline import init_stages, rebuild_outputs_after_edit, run_processi
 from .core.report_generator import (
     evaluate_supplier_remark_for_row,
     infer_report_unit,
+    normalize_report_metadata,
     strip_unit_for_report,
 )
 from .models import (
@@ -49,6 +51,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def ensure_asset_mime_and_html_nocache(request: Request, call_next):
+    response = await call_next(request)
+    path_lower = request.url.path.lower()
+    if path_lower.endswith(".mjs") or path_lower.endswith(".js"):
+        response.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    elif path_lower == "/" or path_lower.endswith(".html"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 @app.on_event("startup")
@@ -359,7 +372,7 @@ def update_report_metadata(job_id: str, payload: ReportMetadata) -> JobRecord:
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    job.report_metadata = payload
+    job.report_metadata = normalize_report_metadata(payload)
     upload_path = get_upload_path(job_id, job.filename)
     out_dir = get_output_dir(job_id)
     exported = export_pdfs(
@@ -393,7 +406,16 @@ def update_report_rows(job_id: str, rows: List[ReportRow]) -> JobRecord:
     for r in rows:
         target = by_id.get(r.detection_id) if r.detection_id else by_no.get(r.sr_no)
         if target is not None:
-            tol_changed = r.tolerance != target.tolerance
+            rep_unit_prev = infer_report_unit(
+                target.type,
+                target.subtype,
+                r.specification or target.specification,
+                target.tolerance,
+                r.unit or target.unit,
+            )
+            tol_changed = strip_unit_for_report(r.tolerance, rep_unit_prev) != strip_unit_for_report(
+                target.tolerance, rep_unit_prev
+            )
             chk_unchanged = not r.checking_method or r.checking_method == target.checking_method
             if r.parameter:
                 target.parameter = r.parameter

@@ -345,12 +345,34 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert updated_det["balloon_pos"] == dragged_pos
     assert updated_det["manual_modified"] is True
 
-    # Editable report metadata keeps other unavailable fields blank
+    # Editable report metadata sets Supplier Name / P.O. No., keeps unmentioned header fields as NA,
+    # and keeps ALL footer fields blank ("") by default (no NA)
+    assert job["report_metadata"]["supplier_name"] == ""
+    assert job["report_metadata"]["po_no"] == "NA"
+    assert job["report_metadata"]["inv_no"] == "NA"
+    assert job["report_metadata"]["inspection_plan"] == "NA"
+    for f_key in (
+        "remarks", "visual_status", "raw_material_tc", "mech_elec_func_test",
+        "other_supporting_docs", "next_process", "conclusion",
+        "vendor_representative", "abb_representative",
+        "qty_offered", "qty_checked", "qty_accepted", "qty_rejected", "qty_rej",
+    ):
+        assert job["report_metadata"][f_key] == "", f"Expected blank footer field {f_key}"
+
     r_meta = client.patch(
         f"/api/jobs/{job_id}/report-metadata",
-        json={**(dragged_job.get("report_metadata") or {}), "supplier_name": "ABB Test Supplier", "po_no": "PO-991"},
+        json={
+            **(dragged_job.get("report_metadata") or {}),
+            "supplier_name": "ABB Test Supplier",
+            "po_no": "PO-991",
+            "remarks": "Clean finish",
+            "qty_offered": "25",
+        },
     )
     assert r_meta.status_code == 200
+    assert r_meta.json()["report_metadata"]["inv_no"] == "NA"
+    assert r_meta.json()["report_metadata"]["conclusion"] == ""
+    assert r_meta.json()["report_metadata"]["remarks"] == "Clean finish"
 
     # Priority numbering verification: 1=Material, 2=Surface Code, 3=Surface Treatment, 4..N=Dimensions/Specs
     rows = job["report_rows"]
@@ -359,8 +381,8 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert rows[2]["sr_no"] == "3" and rows[2]["parameter"] == "Surface Treatment"
 
     # Inline edit report rows:
-    # - Most recent reading (5->1) evaluates Supplier Remark OK (green) / NOT OK (red) against Min/Max
-    # - Not Measurable merges Actual Dimension 1..5 in Excel & PDF
+    # - ALL entered readings (1..5) must lie in [Min, Max] -> Supplier Remark OK (green) else NOT OK (red)
+    # - Not Measurable merges Actual Dimension 1..5 in Excel & PDF with editable text
     dim17_indices = [i for i, r in enumerate(rows) if (r.get("specification") or "").strip() == "17"]
     assert len(dim17_indices) >= 2
     idx_17_a, idx_17_b = dim17_indices[0], dim17_indices[1]
@@ -376,14 +398,14 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     }
     edited_rows[idx_17_a] = {
         **edited_rows[idx_17_a],
-        "actual_dim_1": "17.05",
-        "actual_dim_2": "99.9",
+        "actual_dim_1": "99.9",
+        "actual_dim_2": "17.05",
         "supplier_remark": "",
         "abb_remark": "",
     }
     edited_rows[idx_17_b] = {
         **edited_rows[idx_17_b],
-        "actual_dim_1": "99.9",
+        "actual_dim_1": "17.02",
         "actual_dim_2": "17.05",
         "supplier_remark": "",
         "abb_remark": "",
@@ -391,6 +413,7 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     edited_rows[row_15_idx_list] = {
         **edited_rows[row_15_idx_list],
         "not_measurable": True,
+        "not_measurable_text": "Not Measurable - Blind Hole",
     }
     r_rows = client.patch(f"/api/jobs/{job_id}/report-rows", json=edited_rows)
     assert r_rows.status_code == 200
@@ -457,6 +480,8 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert ws["E1"].value == "INSPECTION REPORT"
     assert "ABB Test Supplier" in str(ws["A4"].value)
     assert "PO-991" in str(ws["I4"].value)
+    assert str(ws["I5"].value).strip().endswith("NA")
+    assert str(ws["I6"].value).strip().endswith("NA")
     assert ws["A7"].value == "SR. NO."
     assert ws["B7"].value == "Parameter"
     assert ws["C7"].value == "Specification"
@@ -479,7 +504,7 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
     assert str(ws.cell(row_15_idx, 5).value) == "14.9"
     assert str(ws.cell(row_15_idx, 6).value) == "15.1"
     assert ws.cell(row_15_idx, 7).value == "mm"
-    assert ws.cell(row_15_idx, 9).value == "Not Measurable"
+    assert ws.cell(row_15_idx, 9).value == "Not Measurable - Blind Hole"
     assert f"I{row_15_idx}:M{row_15_idx}" in {str(rng) for rng in ws.merged_cells.ranges}
 
     xl_17_a = 9 + idx_17_a
@@ -494,7 +519,7 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
         for col in ("INSPECTION REPORT", "SR. NO.", "Parameter", "Specification", "Tolerance", "Tol", "Min", "Max", "Unit", "Checking Method", "Actual Dimension", "Supplier Remark", "ABB Remark"):
             assert col in text, f"Missing '{col}' in ABB report PDF"
-        assert "Not Measurable" in text
+        assert "Not Measurable - Blind Hole" in text
         assert "NOT OK" in text
         assert "Characteristic Description" not in text
         tables = pdf.pages[0].extract_tables()
@@ -508,6 +533,29 @@ def test_full_pipeline_unified_numbering_drag_and_excel_report(tmp_path: Path) -
         assert row_15_cells[4].strip() == "14.9"
         assert row_15_cells[5].strip() == "15.1"
         assert row_15_cells[6].strip() == "mm"
+        # Verify footer contains edited fields and NEVER contains auto-filled 'NA' labels
+        assert "Remarks :- Clean finish" in text
+        for bad_na in (
+            "Acceptable. NA",
+            "Next Process :- NA",
+            "Conclusion:- NA",
+            "Vendor Representative :- NA",
+            "ABB Representative :- NA",
+        ):
+            assert bad_na not in text, f"Unexpected '{bad_na}' in footer PDF"
+
+    # Verify editing Tolerance via PATCH /report-rows auto-fetches Checking Method
+    cur_rows = client.get(f"/api/jobs/{job_id}").json()["report_rows"]
+    cur_rows[idx_17_b] = {**cur_rows[idx_17_b], "tolerance": "±0.05"}
+    r_chk_micro = client.patch(f"/api/jobs/{job_id}/report-rows", json=cur_rows)
+    assert r_chk_micro.status_code == 200
+    assert r_chk_micro.json()["report_rows"][idx_17_b]["checking_method"] == "Micrometer"
+
+    cur_rows = r_chk_micro.json()["report_rows"]
+    cur_rows[idx_17_b] = {**cur_rows[idx_17_b], "tolerance": "±1.5"}
+    r_chk_tape = client.patch(f"/api/jobs/{job_id}/report-rows", json=cur_rows)
+    assert r_chk_tape.status_code == 200
+    assert r_chk_tape.json()["report_rows"][idx_17_b]["checking_method"] == "Measuring Tape"
 
     # Test reset & auto rearrange endpoints
     assert client.post(f"/api/jobs/{job_id}/balloons/rearrange").status_code == 200
@@ -563,14 +611,15 @@ def test_tolerance_based_checking_method() -> None:
     """Verify tolerance-based Checking Method selection for dimensional characteristics."""
     from app.core.engineering_notes_detector import default_checking_method
 
-    # < 0.1 mm -> Micrometer (linear/diameter); Radius always defaults to Radius Gauge
+    # <= 0.1 mm -> Micrometer (linear/diameter); Radius always defaults to Radius Gauge
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.05") == "Micrometer"
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.1") == "Micrometer"
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="+0.08 / -0.02 mm") == "Micrometer"
     assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="±0,09") == "Radius Gauge"
     assert default_checking_method("radius", DetectionType.DIMENSION, tolerance="") == "Radius Gauge"
 
-    # 0.1 <= tol < 1.0 mm -> Vernier / Height Gauge
-    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.1") == "Vernier / Height Gauge"
+    # 0.1 < tol < 1.0 mm -> Vernier / Height Gauge
+    assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.15") == "Vernier / Height Gauge"
     assert default_checking_method("diameter", DetectionType.DIMENSION, tolerance="±0.2 mm") == "Vernier / Height Gauge"
     assert default_checking_method("chamfer", DetectionType.DIMENSION, tolerance="±0.5") == "Vernier / Height Gauge"
     assert default_checking_method("linear", DetectionType.DIMENSION, tolerance="±0.9") == "Vernier / Height Gauge"
@@ -595,7 +644,7 @@ def test_tolerance_based_checking_method() -> None:
 
 
 def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
-    """Verify capsule-framed dimensions become critical Red rhombus balloons while normal ones use Dark Indigo circles."""
+    """Verify capsule-framed dimensions become critical Dark Indigo rhombus balloons while normal ones use Dark Indigo circles."""
     cap_pdf = tmp_path / "capsule_abb.pdf"
     doc = fitz.open()
     pg = doc.new_page(width=842, height=1191)
@@ -642,16 +691,17 @@ def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
     if rect_dim is not None:
         assert rect_dim["is_critical"] is False
 
-    # Verify exported PDF contains Red rhombus drawings for critical and Dark Indigo circles for normal
+    # Verify exported PDF contains Dark Indigo rhombus drawings for critical and Dark Indigo circles for normal
     exp = client.get(f"/api/jobs/{job['job_id']}/export/ballooned_drawing_portrait")
     assert exp.status_code == 200
     out_doc = fitz.open(stream=exp.content, filetype="pdf")
     drawings = out_doc[0].get_drawings() or []
-    red_rhombuses = [
+    indigo_rhombuses = [
         d for d in drawings
         if d.get("color")
-        and abs(d["color"][0] - 1.0) < 0.02
-        and abs(d["color"][1] - 0.0) < 0.02
+        and abs(d["color"][0] - 49.0 / 255.0) < 0.03
+        and abs(d["color"][1] - 46.0 / 255.0) < 0.03
+        and abs(d["color"][2] - 129.0 / 255.0) < 0.03
         and (
             any(it[0] == "qu" for it in d.get("items", []))
             or sum(1 for it in d.get("items", []) if it[0] == "l") == 4
@@ -665,7 +715,7 @@ def test_capsule_critical_rhombus_and_colors(tmp_path: Path) -> None:
         and abs(d["color"][2] - 129.0 / 255.0) < 0.03
         and any(it[0] == "c" for it in d.get("items", []))
     ]
-    assert len(red_rhombuses) >= 1
+    assert len(indigo_rhombuses) >= 1
     assert len(indigo_circles) >= 1
     out_doc.close()
 

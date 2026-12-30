@@ -25,8 +25,7 @@ import {
   updateBalloonSize,
   updateDetection,
 } from "../api";
-
-const ANGLE_CHECKING_OPTIONS = ["Angle Protractor", "CMM", "Profile Projector"];
+import { ANGLE_CHECKING_OPTIONS, checkingMethodFromDetection } from "../utils/checkingMethod";
 
 function isAngleDet(det: DetectionItem): boolean {
   const sub = (det.subtype || "").toLowerCase();
@@ -586,7 +585,7 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             onChange={(e) => setEditDraft({ ...editDraft, balloon_no: e.target.value })}
                           />
                         ) : (
-                          <strong style={{ color: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)" }}>
+                          <strong style={{ color: "var(--balloon-indigo)" }}>
                             {det.is_critical ? `◆ ${det.balloon_no || "?"}` : det.balloon_no || "?"}
                           </strong>
                         )}
@@ -624,7 +623,18 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                           <input
                             className="input-inline"
                             value={editDraft.tolerance ?? det.tolerance}
-                            onChange={(e) => setEditDraft({ ...editDraft, tolerance: e.target.value })}
+                            onChange={(e) => {
+                              const newTol = e.target.value;
+                              const autoChk = checkingMethodFromDetection(
+                                { ...det, ...editDraft } as DetectionItem,
+                                newTol
+                              );
+                              setEditDraft({
+                                ...editDraft,
+                                tolerance: newTol,
+                                ...(autoChk !== null ? { checking_method: autoChk } : {}),
+                              });
+                            }}
                           />
                         ) : (
                           <div style={{ fontSize: 12 }}>
@@ -691,11 +701,11 @@ export const ReviewPage: React.FC<ReviewPageProps> = ({ job, onJobUpdated, onGoP
                             style={{
                               padding: "1px 6px",
                               fontSize: 11,
-                              borderColor: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)",
-                              color: det.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)",
-                              background: det.is_critical ? "var(--abb-red-tint)" : "#eef2ff",
+                              borderColor: "var(--balloon-indigo)",
+                              color: "var(--balloon-indigo)",
+                              background: "#eef2ff",
                             }}
-                            title="Toggle Critical (Red Rhombus) vs Normal (Dark Indigo Circle)"
+                            title="Toggle Critical (Dark Indigo Rhombus) vs Normal (Dark Indigo Circle)"
                             disabled={busy}
                             onClick={async (e) => {
                               e.stopPropagation();

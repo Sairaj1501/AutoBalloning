@@ -183,6 +183,7 @@ class ReportRow(BaseModel):
     supplier_remark: str = ""
     abb_remark: str = ""
     not_measurable: bool = False
+    not_measurable_text: str = "Not Measurable"
     # Traceability fields (kept synced with central DetectionItem registry; not extra report columns)
     detection_id: str = ""
     zone: str = ""

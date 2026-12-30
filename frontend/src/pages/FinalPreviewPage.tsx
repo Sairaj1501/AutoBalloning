@@ -11,8 +11,7 @@ import {
   updateReportMetadata,
   updateReportRows,
 } from "../api";
-
-const ANGLE_CHECKING_OPTIONS = ["Angle Protractor", "CMM", "Profile Projector"];
+import { ANGLE_CHECKING_OPTIONS, checkingMethodFromReportRow } from "../utils/checkingMethod";
 
 function isAngleReportRow(r: ReportRow): boolean {
   const u = (r.unit || "").toLowerCase();
@@ -26,16 +25,27 @@ interface FinalPreviewPageProps {
   onJobUpdated: (job: JobRecord) => void;
 }
 
+const HEADER_NA_KEYS = new Set<keyof ReportMetadata>([
+  "po_no",
+  "po_date",
+  "drg_no",
+  "rev_no",
+  "inv_no",
+  "inv_date",
+  "description",
+  "inspection_plan",
+]);
+
 const EMPTY_META: ReportMetadata = {
   supplier_name: "",
-  po_no: "",
-  po_date: "",
-  drg_no: "",
-  rev_no: "",
-  inv_no: "",
-  inv_date: "",
-  description: "",
-  inspection_plan: "",
+  po_no: "NA",
+  po_date: "NA",
+  drg_no: "NA",
+  rev_no: "NA",
+  inv_no: "NA",
+  inv_date: "NA",
+  description: "NA",
+  inspection_plan: "NA",
   remarks: "",
   visual_status: "",
   raw_material_tc: "",
@@ -51,6 +61,19 @@ const EMPTY_META: ReportMetadata = {
   qty_rejected: "",
   qty_rej: "",
 };
+
+function normalizeMetaDefaults(meta?: Partial<ReportMetadata> | null): ReportMetadata {
+  const out: Record<string, string> = {};
+  (Object.keys(EMPTY_META) as (keyof ReportMetadata)[]).forEach((k) => {
+    const s = String(meta?.[k] || "").trim();
+    if (HEADER_NA_KEYS.has(k)) {
+      out[k] = !s || s === "Not specified" || s === "Requires verification" ? "NA" : s;
+    } else {
+      out[k] = s === "Not specified" || s === "Requires verification" ? "" : s;
+    }
+  });
+  return out as unknown as ReportMetadata;
+}
 
 const ISO2768_OPTIONS = [
   "DIN ISO 2768-fH",
@@ -125,9 +148,9 @@ function parseBoundScalar(raw: string): number | null {
   return nm ? Number(nm[1]) : null;
 }
 
-function evaluateReadingAgainstRow(row: ReportRow, latestRaw: string): "OK" | "NOT OK" | null {
-  const valStr = (latestRaw || "").trim();
-  if (!valStr) return null;
+function evaluateAllReadingsAgainstRow(row: ReportRow): "OK" | "NOT OK" | null {
+  const vals = ACTUAL_DIM_FIELDS.map((f) => String(row[f] || "").trim()).filter(Boolean);
+  if (!vals.length) return null;
   const minStr = (row.min_limit || "").trim();
   const maxStr = (row.max_limit || "").trim();
   if (!minStr || !maxStr) return null;
@@ -135,7 +158,6 @@ function evaluateReadingAgainstRow(row: ReportRow, latestRaw: string): "OK" | "N
   if (minStr.toLowerCase().includes("x") && maxStr.toLowerCase().includes("x")) {
     const loParts = minStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
     const hiParts = maxStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
-    const vParts = valStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
     if (
       loParts.length >= 2 &&
       hiParts.length >= 2 &&
@@ -144,28 +166,47 @@ function evaluateReadingAgainstRow(row: ReportRow, latestRaw: string): "OK" | "N
       hiParts[0] !== null &&
       hiParts[1] !== null
     ) {
-      if (vParts.length >= 2 && vParts[0] !== null && vParts[1] !== null) {
-        const ok =
-          vParts[0] >= loParts[0] - 1e-9 &&
-          vParts[0] <= hiParts[0] + 1e-9 &&
-          vParts[1] >= loParts[1] - 1e-9 &&
-          vParts[1] <= hiParts[1] + 1e-9;
-        return ok ? "OK" : "NOT OK";
+      let checkedAny = false;
+      for (const valStr of vals) {
+        const vParts = valStr.split(/\s*[x×]\s*/i).map(parseBoundScalar);
+        if (vParts.length >= 2 && vParts[0] !== null && vParts[1] !== null) {
+          checkedAny = true;
+          if (
+            vParts[0] < loParts[0] - 1e-9 ||
+            vParts[0] > hiParts[0] + 1e-9 ||
+            vParts[1] < loParts[1] - 1e-9 ||
+            vParts[1] > hiParts[1] + 1e-9
+          ) {
+            return "NOT OK";
+          }
+        } else if (vParts.length === 1 && vParts[0] !== null) {
+          checkedAny = true;
+          if (vParts[0] < loParts[0] - 1e-9 || vParts[0] > hiParts[0] + 1e-9) {
+            return "NOT OK";
+          }
+        }
       }
-      if (vParts.length === 1 && vParts[0] !== null) {
-        return vParts[0] >= loParts[0] - 1e-9 && vParts[0] <= hiParts[0] + 1e-9 ? "OK" : "NOT OK";
-      }
+      return checkedAny ? "OK" : null;
     }
     return null;
   }
 
   const lo = parseBoundScalar(minStr);
   const hi = parseBoundScalar(maxStr);
-  const v = parseBoundScalar(valStr);
-  if (lo === null || hi === null || v === null) return null;
+  if (lo === null || hi === null) return null;
   const loB = Math.min(lo, hi);
   const hiB = Math.max(lo, hi);
-  return v >= loB - 1e-9 && v <= hiB + 1e-9 ? "OK" : "NOT OK";
+
+  let checkedAny = false;
+  for (const valStr of vals) {
+    const v = parseBoundScalar(valStr);
+    if (v === null) continue;
+    checkedAny = true;
+    if (v < loB - 1e-9 || v > hiB + 1e-9) {
+      return "NOT OK";
+    }
+  }
+  return checkedAny ? "OK" : null;
 }
 
 export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUpdated }) => {
@@ -186,21 +227,27 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
   const [isoChoice, setIsoChoice] = useState<string>(
     job.general_tolerance_standard || "DIN ISO 2768-mK"
   );
-  const [metaDraft, setMetaDraft] = useState<ReportMetadata>({
-    ...EMPTY_META,
-    ...(job.report_metadata || {}),
-  });
+  const [metaDraft, setMetaDraft] = useState<ReportMetadata>(
+    normalizeMetaDefaults(job.report_metadata)
+  );
   const [rowDrafts, setRowDrafts] = useState<ReportRow[]>(job.report_rows || []);
   const [rowsDirty, setRowsDirty] = useState(false);
+  const [metaDirty, setMetaDirty] = useState(false);
 
   useEffect(() => {
-    setMetaDraft({ ...EMPTY_META, ...(job.report_metadata || {}) });
+    setMetaDraft(normalizeMetaDefaults(job.report_metadata));
     setRowDrafts(job.report_rows || []);
     setRowsDirty(false);
+    setMetaDirty(false);
     if (job.general_tolerance_standard) {
       setIsoChoice(job.general_tolerance_standard);
     }
-  }, [job.job_id, job.updated_at, job.report_rows, job.general_tolerance_standard]);
+  }, [job.job_id, job.updated_at, job.report_metadata, job.report_rows, job.general_tolerance_standard]);
+
+  const handleMetaFieldChange = (field: keyof ReportMetadata, val: string) => {
+    setMetaDraft((prev) => ({ ...prev, [field]: val }));
+    setMetaDirty(true);
+  };
 
   const handleApprove = async () => {
     setApproving(true);
@@ -216,7 +263,8 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
     e.preventDefault();
     setSavingMeta(true);
     try {
-      const updated = await updateReportMetadata(job.job_id, metaDraft);
+      const updated = await updateReportMetadata(job.job_id, normalizeMetaDefaults(metaDraft));
+      setMetaDirty(false);
       onJobUpdated(updated);
       setShowMetaEditor(false);
     } finally {
@@ -238,6 +286,12 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
           nextRow.min_limit = min;
           nextRow.max_limit = max;
         }
+        if (field === "tolerance") {
+          const autoMethod = checkingMethodFromReportRow(nextRow, val);
+          if (autoMethod !== null) {
+            nextRow.checking_method = autoMethod;
+          }
+        }
         if (
           !nextRow.not_measurable &&
           (ACTUAL_DIM_FIELDS.includes(field) ||
@@ -246,20 +300,9 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
             field === "min_limit" ||
             field === "max_limit")
         ) {
-          let latest = "";
-          if (ACTUAL_DIM_FIELDS.includes(field) && val.trim()) {
-            latest = val.trim();
-          } else {
-            for (let k = ACTUAL_DIM_FIELDS.length - 1; k >= 0; k--) {
-              const v = String(nextRow[ACTUAL_DIM_FIELDS[k]] || "").trim();
-              if (v) {
-                latest = v;
-                break;
-              }
-            }
-          }
-          if (latest) {
-            const verdict = evaluateReadingAgainstRow(nextRow, latest);
+          const hasAnyReading = ACTUAL_DIM_FIELDS.some((f) => String(nextRow[f] || "").trim() !== "");
+          if (hasAnyReading) {
+            const verdict = evaluateAllReadingsAgainstRow(nextRow);
             if (verdict) {
               nextRow.supplier_remark = verdict;
             }
@@ -285,6 +328,9 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
         return {
           ...row,
           not_measurable: nextNm,
+          not_measurable_text: nextNm
+            ? (row.not_measurable_text || "").trim() || "Not Measurable"
+            : row.not_measurable_text,
           actual_dim_1: nextNm ? "" : row.actual_dim_1,
           actual_dim_2: nextNm ? "" : row.actual_dim_2,
           actual_dim_3: nextNm ? "" : row.actual_dim_3,
@@ -301,9 +347,16 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
   const handleSaveRows = async () => {
     setSavingRows(true);
     try {
-      const updated = await updateReportRows(job.job_id, rowDrafts);
-      setRowsDirty(false);
-      onJobUpdated(updated);
+      let latest = job;
+      if (metaDirty) {
+        latest = await updateReportMetadata(job.job_id, normalizeMetaDefaults(metaDraft));
+        setMetaDirty(false);
+      }
+      if (rowsDirty || !metaDirty) {
+        latest = await updateReportRows(job.job_id, rowDrafts);
+        setRowsDirty(false);
+      }
+      onJobUpdated(latest);
     } finally {
       setSavingRows(false);
     }
@@ -498,12 +551,17 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                 ["description", "Description"],
                 ["inspection_plan", "Inspection Plan"],
                 ["remarks", "Remarks"],
+                ["visual_status", "Visual (Acceptable / Non Acceptable)"],
+                ["raw_material_tc", "Submission Of Raw Material T.C (S)"],
+                ["mech_elec_func_test", "Report On Mech./Elec./Func. Test"],
+                ["other_supporting_docs", "Any Other Supporting Documents"],
                 ["next_process", "Next Process"],
                 ["conclusion", "Conclusion"],
                 ["qty_offered", "Qty. Offered (Lot Size)"],
-                ["qty_checked", "Qty Checked"],
+                ["qty_checked", "Qty Checked (sampling/I.P. No)"],
                 ["qty_accepted", "Qty. Accepted"],
                 ["qty_rejected", "Qty. Rejected"],
+                ["qty_rej", "Qty. Rej."],
                 ["vendor_representative", "Vendor Representative"],
                 ["abb_representative", "ABB Representative"],
               ] as [keyof ReportMetadata, string][]
@@ -512,9 +570,19 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                 {label}
                 <input
                   className="input-inline"
-                  value={metaDraft[k] || ""}
-                  placeholder="Blank unless applicable"
-                  onChange={(e) => setMetaDraft({ ...metaDraft, [k]: e.target.value })}
+                  value={metaDraft[k] ?? (HEADER_NA_KEYS.has(k) ? "NA" : "")}
+                  placeholder={HEADER_NA_KEYS.has(k) ? "NA" : "Leave blank or enter value"}
+                  onFocus={() => {
+                    if (HEADER_NA_KEYS.has(k) && metaDraft[k] === "NA") {
+                      handleMetaFieldChange(k, "");
+                    }
+                  }}
+                  onBlur={() => {
+                    if (HEADER_NA_KEYS.has(k) && !String(metaDraft[k] || "").trim()) {
+                      handleMetaFieldChange(k, "NA");
+                    }
+                  }}
+                  onChange={(e) => handleMetaFieldChange(k, e.target.value)}
                 />
               </label>
             ))}
@@ -685,10 +753,10 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                     </button>
                     <button
                       className="btn btn-sm btn-primary"
-                      disabled={savingRows || !rowsDirty}
+                      disabled={savingRows || (!rowsDirty && !metaDirty)}
                       onClick={handleSaveRows}
                     >
-                      <Save size={13} /> {savingRows ? "Saving..." : rowsDirty ? "Save Report Changes*" : "Report Saved"}
+                      <Save size={13} /> {savingRows ? "Saving..." : rowsDirty || metaDirty ? "Save Report Changes*" : "Report Saved"}
                     </button>
                   </>
                 )}
@@ -697,28 +765,46 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
           </div>
 
           <div className="report-meta-grid">
-            <div>
-              <div className="report-meta-label">Supplier Name</div>
-              <div className="report-meta-val">{metaDraft.supplier_name || "—"}</div>
-            </div>
-            <div>
-              <div className="report-meta-label">P.O. No. / Dt</div>
-              <div className="report-meta-val">{metaDraft.po_no || "—"}</div>
-            </div>
-            <div>
-              <div className="report-meta-label">Drg. No. / REV. NO.</div>
-              <div className="report-meta-val">
-                {metaDraft.drg_no || "—"} {metaDraft.rev_no ? `(${metaDraft.rev_no})` : ""}
+            {(
+              [
+                ["supplier_name", "Supplier Name", false],
+                ["po_no", "P.O. No.", false],
+                ["po_date", "P.O. Dt", false],
+                ["drg_no", "Drg. No.", false],
+                ["rev_no", "REV. NO.", false],
+                ["inv_no", "Inv. No.", false],
+                ["inv_date", "Inv. Dt", false],
+                ["description", "Description", true],
+                ["inspection_plan", "Inspection Plan", true],
+              ] as [keyof ReportMetadata, string, boolean][]
+            ).map(([k, label, wide]) => (
+              <div key={k} style={wide ? { gridColumn: "span 2" } : undefined}>
+                <div className="report-meta-label">{label}</div>
+                {editReportMode ? (
+                  <input
+                    className="input-inline"
+                    style={{ marginTop: 2 }}
+                    value={metaDraft[k] ?? (HEADER_NA_KEYS.has(k) ? "NA" : "")}
+                    placeholder={HEADER_NA_KEYS.has(k) ? "NA" : "Enter supplier name"}
+                    onFocus={() => {
+                      if (HEADER_NA_KEYS.has(k) && metaDraft[k] === "NA") {
+                        handleMetaFieldChange(k, "");
+                      }
+                    }}
+                    onBlur={() => {
+                      if (HEADER_NA_KEYS.has(k) && !String(metaDraft[k] || "").trim()) {
+                        handleMetaFieldChange(k, "NA");
+                      }
+                    }}
+                    onChange={(e) => handleMetaFieldChange(k, e.target.value)}
+                  />
+                ) : (
+                  <div className="report-meta-val">
+                    {metaDraft[k] || (k === "supplier_name" ? "—" : "NA")}
+                  </div>
+                )}
               </div>
-            </div>
-            <div>
-              <div className="report-meta-label">Inv. No. / Dt</div>
-              <div className="report-meta-val">{metaDraft.inv_no || "—"}</div>
-            </div>
-            <div style={{ gridColumn: "span 2" }}>
-              <div className="report-meta-label">Description</div>
-              <div className="report-meta-val">{metaDraft.description || "—"}</div>
-            </div>
+            ))}
           </div>
 
           {reportViewMode === "pdf" ? (
@@ -762,10 +848,9 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                 {rowDrafts.map((r, idx) => (
                   <tr
                     key={`${r.sr_no}-${idx}`}
-                    style={r.is_critical ? { background: "#fff5f5" } : undefined}
                   >
                     <td style={{ textAlign: "center" }}>
-                      <strong style={{ color: r.is_critical ? "var(--abb-red)" : "var(--balloon-indigo)" }}>
+                      <strong style={{ color: "var(--balloon-indigo)" }}>
                         {r.is_critical ? `◆ ${r.sr_no}` : r.sr_no}
                       </strong>
                     </td>
@@ -857,7 +942,16 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                     </td>
                     {r.not_measurable ? (
                       <td colSpan={5} className="nm-merged-cell">
-                        Not Measurable
+                        {editReportMode ? (
+                          <input
+                            className="input-inline nm-merged-input"
+                            value={r.not_measurable_text ?? "Not Measurable"}
+                            placeholder="Not Measurable"
+                            onChange={(e) => handleCellChange(idx, "not_measurable_text", e.target.value)}
+                          />
+                        ) : (
+                          r.not_measurable_text || "Not Measurable"
+                        )}
                       </td>
                     ) : (
                       ACTUAL_DIM_FIELDS.map((col) => (
@@ -934,6 +1028,100 @@ export const FinalPreviewPage: React.FC<FinalPreviewPageProps> = ({ job, onJobUp
                 ))}
               </tbody>
             </table>
+
+            {/* Editable ABB Inspection Report Footer (blank by default — no NA) */}
+            <div className="report-footer-block">
+              {(
+                [
+                  ["remarks", "Remarks :-"],
+                  ["visual_status", "Visual :- Acceptable / Non Acceptable."],
+                  ["raw_material_tc", "Submission Of Raw Material T.C (S) : Yes / No / Ref. No."],
+                  [
+                    "mech_elec_func_test",
+                    "Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :- Yes / No / N.A. / Ref. No:-",
+                  ],
+                  [
+                    "other_supporting_docs",
+                    "Any Other Supporting Documents :- Yes / No / N.A. / Ref . No.",
+                  ],
+                  ["next_process", "Next Process :-"],
+                  ["conclusion", "Conclusion:-"],
+                ] as [keyof ReportMetadata, string][]
+              ).map(([fk, label]) => (
+                <div key={fk} className="report-footer-row">
+                  <span className="report-footer-row-label">{label}</span>
+                  {editReportMode ? (
+                    <input
+                      className="input-inline"
+                      style={{ flex: 1, minWidth: 160 }}
+                      value={metaDraft[fk] ?? ""}
+                      onChange={(e) => handleMetaFieldChange(fk, e.target.value)}
+                    />
+                  ) : (
+                    <span>{metaDraft[fk] || ""}</span>
+                  )}
+                </div>
+              ))}
+
+              <div className="report-footer-signgrid">
+                <div className="report-footer-rep-box">
+                  <span className="report-footer-row-label">Vendor Representative :-</span>
+                  {editReportMode ? (
+                    <input
+                      className="input-inline"
+                      value={metaDraft.vendor_representative ?? ""}
+                      onChange={(e) =>
+                        handleMetaFieldChange("vendor_representative", e.target.value)
+                      }
+                    />
+                  ) : (
+                    <span>{metaDraft.vendor_representative || ""}</span>
+                  )}
+                </div>
+
+                <div className="report-footer-qty-box">
+                  {(
+                    [
+                      ["qty_offered", "Qty. Offered (Lot Size)"],
+                      ["qty_checked", "Qty Checked as per sampling/I.P. No"],
+                      ["qty_accepted", "Qty. Accepted"],
+                      ["qty_rejected", "Qty. Rejected"],
+                      ["qty_rej", "Qty. Rej.:-"],
+                    ] as [keyof ReportMetadata, string][]
+                  ).map(([qk, qLabel]) => (
+                    <div key={qk} className="report-footer-qty-row">
+                      <span className="report-footer-row-label" style={{ whiteSpace: "normal", fontSize: 11 }}>
+                        {qLabel}
+                      </span>
+                      {editReportMode ? (
+                        <input
+                          className="input-inline"
+                          value={metaDraft[qk] ?? ""}
+                          onChange={(e) => handleMetaFieldChange(qk, e.target.value)}
+                        />
+                      ) : (
+                        <span>{metaDraft[qk] || ""}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="report-footer-rep-box">
+                  <span className="report-footer-row-label">ABB Representative :-</span>
+                  {editReportMode ? (
+                    <input
+                      className="input-inline"
+                      value={metaDraft.abb_representative ?? ""}
+                      onChange={(e) =>
+                        handleMetaFieldChange("abb_representative", e.target.value)
+                      }
+                    />
+                  ) : (
+                    <span>{metaDraft.abb_representative || ""}</span>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
           )}
         </div>

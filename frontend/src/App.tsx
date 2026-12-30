@@ -82,7 +82,7 @@ export const App: React.FC = () => {
           <span className="brand-divider" aria-hidden="true" />
           <div>
             <div className="brand-title">
-              Automated Engineering Drawing Ballooning &amp; Inspection Report System
+              ABB Automated Engineering Drawing Ballooning &amp; Inspection Report
             </div>
             <div className="brand-subtitle">Local Quality Assurance Workspace</div>
           </div>

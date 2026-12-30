@@ -401,8 +401,8 @@ tr.selected-row {
 }
 
 .det-overlay.critical {
-  border-color: rgba(255, 0, 15, 0.85);
-  background: rgba(255, 0, 15, 0.10);
+  border-color: rgba(49, 46, 129, 0.85);
+  background: rgba(49, 46, 129, 0.10);
 }
 
 .det-overlay.tol {
@@ -425,8 +425,8 @@ tr.selected-row {
 }
 
 .det-overlay.critical.selected {
-  background: rgba(255, 0, 15, 0.22);
-  box-shadow: 0 0 0 3px rgba(255, 0, 15, 0.28);
+  background: rgba(49, 46, 129, 0.22);
+  box-shadow: 0 0 0 3px rgba(49, 46, 129, 0.28);
 }
 
 .balloon-pin {
@@ -463,8 +463,8 @@ tr.selected-row {
 .balloon-pin.critical {
   border-radius: 2px;
   transform: translate(-50%, -50%) rotate(45deg);
-  border-color: var(--abb-red);
-  color: var(--abb-red);
+  border-color: var(--balloon-indigo);
+  color: var(--balloon-indigo);
 }
 
 .balloon-pin.critical > span {
@@ -474,7 +474,7 @@ tr.selected-row {
 
 .balloon-pin.critical.selected {
   transform: translate(-50%, -50%) rotate(45deg) scale(1.22);
-  background: var(--abb-red);
+  background: var(--balloon-indigo);
   color: #ffffff;
 }
 
@@ -581,6 +581,14 @@ tr.selected-row {
   font-style: italic;
 }
 
+.nm-merged-input {
+  text-align: center;
+  background: #ffffff;
+  color: #334155;
+  font-weight: 600;
+  font-style: italic;
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -651,4 +659,57 @@ tr.selected-row {
   font-weight: 700;
   color: var(--abb-black);
   margin-top: 1px;
+}
+
+.report-footer-block {
+  margin-top: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: #ffffff;
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.report-footer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.report-footer-row-label {
+  font-weight: 700;
+  color: var(--abb-black);
+  white-space: nowrap;
+}
+
+.report-footer-signgrid {
+  display: grid;
+  grid-template-columns: 1.1fr 1.4fr 1.1fr;
+}
+
+.report-footer-rep-box {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.report-footer-qty-box {
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+
+.report-footer-qty-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.report-footer-qty-row:last-child {
+  border-bottom: none;
 }

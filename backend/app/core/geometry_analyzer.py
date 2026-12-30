@@ -282,7 +282,7 @@ def _detect_capsules_via_opencv(page: fitz.Page) -> List[BBox]:
     pix = page.get_pixmap(dpi=dpi, alpha=False)
     img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if pix.n >= 3 else img
-    _, bw = cv2.threshold(gray, 212, 255, cv2.THRESH_BINARY_INV)
+    _, bw = cv2.threshold(gray, 222, 255, cv2.THRESH_BINARY_INV)
     contours, hierarchy = cv2.findContours(bw, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is None:
         return []

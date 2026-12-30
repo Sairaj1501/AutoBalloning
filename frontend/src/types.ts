@@ -112,6 +112,7 @@ export interface ReportRow {
   supplier_remark: string;
   abb_remark: string;
   not_measurable?: boolean;
+  not_measurable_text?: string;
   detection_id?: string;
   zone?: string;
   category?: string;

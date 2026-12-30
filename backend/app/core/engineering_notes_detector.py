@@ -241,7 +241,7 @@ def checking_method_for_tolerance(tolerance: Optional[str]) -> Optional[str]:
     tol_val = _extract_tolerance_value_mm(tolerance)
     if tol_val is None:
         return None
-    if tol_val < 0.1:
+    if tol_val <= 0.1:
         return "Micrometer"
     if tol_val < 1.0:
         return "Vernier / Height Gauge"

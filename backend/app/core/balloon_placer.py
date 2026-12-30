@@ -10,7 +10,7 @@ from .text_extractor import TextSpan
 
 BALLOON_RADIUS = 7.2
 NORMAL_BALLOON_COLOR = (49.0 / 255.0, 46.0 / 255.0, 129.0 / 255.0)  # Dark Indigo (#312E81)
-CRITICAL_BALLOON_COLOR = (1.0, 0.0, 15.0 / 255.0)  # Official ABB Red (#FF000F)
+CRITICAL_BALLOON_COLOR = NORMAL_BALLOON_COLOR  # Same dark indigo color for capsule rhombus balloons
 DIM_COLOR = NORMAL_BALLOON_COLOR
 
 
@@ -291,7 +291,7 @@ def render_balloons_onto_pdf(
     detections: List[DetectionItem],
     balloon_scale: float = 1.0,
 ) -> None:
-    """Overlay vector balloons (Dark Indigo circles for normal, Red rhombuses for critical capsule dimensions) & 90-deg labels."""
+    """Overlay vector balloons (Dark Indigo circles for normal, Dark Indigo rhombuses for critical capsule dimensions) & 90-deg labels."""
     sc = max(0.5, min(2.0, float(balloon_scale or 1.0)))
     helv_font = fitz.Font("helv")
     doc = fitz.open(input_pdf_path)

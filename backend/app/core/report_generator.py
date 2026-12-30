@@ -117,17 +117,42 @@ def extract_drawing_metadata(
     }
 
 
+HEADER_NA_META_FIELDS = {
+    "po_no",
+    "po_date",
+    "drg_no",
+    "rev_no",
+    "inv_no",
+    "inv_date",
+    "description",
+    "inspection_plan",
+}
+
+
+def normalize_report_metadata(existing: Optional[ReportMetadata] = None) -> ReportMetadata:
+    """Default unmentioned header fields (except supplier_name) to 'NA', and keep footer fields blank ('') when empty."""
+    base = existing.model_copy() if existing else ReportMetadata()
+    data = base.model_dump()
+    for k, v in data.items():
+        s = (v or "").strip()
+        if k in HEADER_NA_META_FIELDS:
+            data[k] = "NA" if (not s or s in ("Not specified", "Requires verification")) else s
+        else:
+            data[k] = "" if s in ("Not specified", "Requires verification") else s
+    return ReportMetadata(**data)
+
+
 def init_report_metadata_from_drawing(
     drawing_meta: Dict[str, str],
     existing: Optional[ReportMetadata] = None,
 ) -> ReportMetadata:
-    """Populate only drawing-verified fields; leave unavailable Supplier/PO/Invoice/Footer fields blank."""
-    rm = existing.model_copy() if existing else ReportMetadata()
-    if not rm.drg_no and drawing_meta.get("drawing_number"):
+    """Populate drawing-verified fields; keep supplier_name editable and default unmentioned fields to 'NA'."""
+    rm = normalize_report_metadata(existing)
+    if rm.drg_no == "NA" and drawing_meta.get("drawing_number"):
         rm.drg_no = drawing_meta["drawing_number"]
-    if not rm.rev_no and drawing_meta.get("revision"):
+    if rm.rev_no == "NA" and drawing_meta.get("revision"):
         rm.rev_no = drawing_meta["revision"]
-    if not rm.description and drawing_meta.get("part_name"):
+    if rm.description == "NA" and drawing_meta.get("part_name"):
         rm.description = drawing_meta["part_name"]
     return rm
 
@@ -222,20 +247,22 @@ def _parse_bound_number(val_str: str) -> Optional[float]:
 
 
 def evaluate_supplier_remark_for_row(row: ReportRow) -> None:
-    """Auto-evaluate most recent actual reading (5->1) against Min/Max -> 'OK' or 'NOT OK' in Supplier Remark."""
+    """Auto-evaluate ALL entered actual readings (1..5) against Min/Max -> 'OK' if all pass, else 'NOT OK'."""
     if row.not_measurable:
         for k in ("actual_dim_1", "actual_dim_2", "actual_dim_3", "actual_dim_4", "actual_dim_5"):
             setattr(row, k, "")
+        if not (row.not_measurable_text or "").strip():
+            row.not_measurable_text = "Not Measurable"
         if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
             row.supplier_remark = ""
         return
 
     readings = [
         (getattr(row, f"actual_dim_{k}", "") or "").strip()
-        for k in range(5, 0, -1)
+        for k in range(1, 6)
     ]
-    latest = next((v for v in readings if v), "")
-    if not latest:
+    entered = [v for v in readings if v]
+    if not entered:
         if (row.supplier_remark or "").strip().upper() in ("OK", "NOT OK"):
             row.supplier_remark = ""
         return
@@ -249,29 +276,34 @@ def evaluate_supplier_remark_for_row(row: ReportRow) -> None:
     if "x" in min_s.lower() and "x" in max_s.lower():
         min_parts = re.split(r"\s*[x×]\s*", min_s, flags=re.IGNORECASE)
         max_parts = re.split(r"\s*[x×]\s*", max_s, flags=re.IGNORECASE)
-        val_parts = re.split(r"\s*[x×]\s*", latest, flags=re.IGNORECASE)
         lo_nums = [_parse_bound_number(p) for p in min_parts]
         hi_nums = [_parse_bound_number(p) for p in max_parts]
-        v_nums = [_parse_bound_number(p) for p in val_parts]
         if len(lo_nums) >= 2 and len(hi_nums) >= 2 and all(x is not None for x in lo_nums[:2] + hi_nums[:2]):
-            if len(v_nums) >= 2 and v_nums[0] is not None and v_nums[1] is not None:
-                in_tol = (
-                    (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
-                    and (lo_nums[1] - 1e-9) <= v_nums[1] <= (hi_nums[1] + 1e-9)
-                )
-                row.supplier_remark = "OK" if in_tol else "NOT OK"
-            elif len(v_nums) == 1 and v_nums[0] is not None:
-                in_tol = (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
-                row.supplier_remark = "OK" if in_tol else "NOT OK"
+            checks: List[bool] = []
+            for r_val in entered:
+                val_parts = re.split(r"\s*[x×]\s*", r_val, flags=re.IGNORECASE)
+                v_nums = [_parse_bound_number(p) for p in val_parts]
+                if len(v_nums) >= 2 and v_nums[0] is not None and v_nums[1] is not None:
+                    checks.append(
+                        (lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9)
+                        and (lo_nums[1] - 1e-9) <= v_nums[1] <= (hi_nums[1] + 1e-9)
+                    )
+                elif len(v_nums) == 1 and v_nums[0] is not None:
+                    checks.append((lo_nums[0] - 1e-9) <= v_nums[0] <= (hi_nums[0] + 1e-9))
+            if checks:
+                row.supplier_remark = "OK" if all(checks) else "NOT OK"
         return
 
     lo = _parse_bound_number(min_s)
     hi = _parse_bound_number(max_s)
-    val = _parse_bound_number(latest)
-    if lo is None or hi is None or val is None:
+    if lo is None or hi is None:
         return
     lo_b, hi_b = min(lo, hi), max(lo, hi)
-    row.supplier_remark = "OK" if (lo_b - 1e-9) <= val <= (hi_b + 1e-9) else "NOT OK"
+    parsed_vals = [_parse_bound_number(v) for v in entered]
+    numeric_vals = [v for v in parsed_vals if v is not None]
+    if not numeric_vals:
+        return
+    row.supplier_remark = "OK" if all((lo_b - 1e-9) <= v <= (hi_b + 1e-9) for v in numeric_vals) else "NOT OK"
 
 
 def build_report_rows(detections: List[DetectionItem]) -> List[ReportRow]:
@@ -340,7 +372,7 @@ def generate_inspection_report_xlsx(
     """Populate exact ABB Inspection Report.xls template (15 cols with Tol/Min/Max + Unit) with logo, rows, and footer."""
     wb = openpyxl.load_workbook(str(ABB_TEMPLATE_XLSX))
     ws = wb.active
-    meta = report_meta or ReportMetadata()
+    meta = normalize_report_metadata(report_meta)
 
     def _map_old_col(c: int) -> int:
         return c if c <= 4 else c + 3
@@ -401,14 +433,14 @@ def generate_inspection_report_xlsx(
     # 1. Populate Header cells & 2-row table headers (Tol | Min | Max under Tolerance, then Unit)
     ws["E1"].value = "INSPECTION REPORT"
     ws["A4"].value = f"Supplier Name :- {meta.supplier_name}" if meta.supplier_name else "Supplier Name :- "
-    ws["I4"].value = f"P.O. No.:- {meta.po_no}" if meta.po_no else "P.O. No.:- "
-    ws["M4"].value = f"Dt:- {meta.po_date}" if meta.po_date else "Dt:-"
-    ws["A5"].value = f"Drg. No.:- {meta.drg_no}" if meta.drg_no else "Drg. No.:-"
-    ws["E5"].value = f"REV. NO. {meta.rev_no}" if meta.rev_no else "REV. NO."
-    ws["I5"].value = f"Inv. No.:- {meta.inv_no}" if meta.inv_no else "Inv. No.:- "
-    ws["M5"].value = f"Dt:- {meta.inv_date}" if meta.inv_date else "Dt:-"
-    ws["A6"].value = f"Description:- {meta.description}" if meta.description else "Description:-"
-    ws["I6"].value = f"Inspection Plan:- {meta.inspection_plan}" if meta.inspection_plan else "Inspection Plan:-"
+    ws["I4"].value = f"P.O. No.:- {meta.po_no}"
+    ws["M4"].value = f"Dt:- {meta.po_date}"
+    ws["A5"].value = f"Drg. No.:- {meta.drg_no}"
+    ws["E5"].value = f"REV. NO. {meta.rev_no}"
+    ws["I5"].value = f"Inv. No.:- {meta.inv_no}"
+    ws["M5"].value = f"Dt:- {meta.inv_date}"
+    ws["A6"].value = f"Description:- {meta.description}"
+    ws["I6"].value = f"Inspection Plan:- {meta.inspection_plan}"
 
     ws["A7"].value = "SR. NO."
     ws["B7"].value = "Parameter"
@@ -463,11 +495,11 @@ def generate_inspection_report_xlsx(
     ok_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
     ng_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
     nm_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
-    crit_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
 
     for idx in range(total_data_slots):
         r_num = 9 + idx
         row_obj = rows[idx] if idx < len(rows) else None
+        nm_label = ((row_obj.not_measurable_text or "").strip() or "Not Measurable") if row_obj else "Not Measurable"
         vals = (
             [
                 row_obj.sr_no,
@@ -478,7 +510,7 @@ def generate_inspection_report_xlsx(
                 row_obj.max_limit,
                 row_obj.unit,
                 row_obj.checking_method,
-                "Not Measurable" if row_obj.not_measurable else row_obj.actual_dim_1,
+                nm_label if row_obj.not_measurable else row_obj.actual_dim_1,
                 "" if row_obj.not_measurable else row_obj.actual_dim_2,
                 "" if row_obj.not_measurable else row_obj.actual_dim_3,
                 "" if row_obj.not_measurable else row_obj.actual_dim_4,
@@ -497,11 +529,9 @@ def generate_inspection_report_xlsx(
             cell.value = int(v) if (c_idx == 1 and v.isdigit()) else (v or None)
             if c_idx == 1 and row_obj:
                 sr_font = copy(cell.font)
-                sr_font.color = "FF000F" if row_obj.is_critical else "312E81"
+                sr_font.color = "312E81"
                 sr_font.bold = True
                 cell.font = sr_font
-                if row_obj.is_critical:
-                    cell.fill = copy(crit_fill)
             al = copy(cell.alignment)
             al.wrap_text = True
             if c_idx == 7:
@@ -563,21 +593,30 @@ def generate_inspection_report_xlsx(
             end_column=c1,
         )
 
-    # Populate editable footer fields ONLY when user supplied values
-    if meta.remarks:
-        ws.cell(row=footer_start, column=1).value = f"Remarks :- {meta.remarks}"
-    if meta.next_process:
-        ws.cell(row=footer_start + 5, column=1).value = f"Next Process :- {meta.next_process}"
-    if meta.conclusion:
-        ws.cell(row=footer_start + 6, column=1).value = f"Conclusion:- {meta.conclusion}"
-    if meta.vendor_representative:
-        ws.cell(row=footer_start + 8, column=1).value = f"Vendor Representative :- {meta.vendor_representative}"
-    if meta.abb_representative:
-        ws.cell(row=footer_start + 8, column=11).value = f"ABB Representative :- {meta.abb_representative}"
+    # Populate editable footer fields (leave blank when not filled)
+    def _lbl(prefix: str, val: str) -> str:
+        v = (val or "").strip()
+        return f"{prefix} {v}" if v else prefix
+
+    ws.cell(row=footer_start, column=1).value = _lbl("Remarks :-", meta.remarks)
+    ws.cell(row=footer_start + 1, column=1).value = _lbl("Visual :- Acceptable / Non Acceptable.", meta.visual_status)
+    ws.cell(row=footer_start + 2, column=1).value = _lbl("Submission Of Raw Material T.C (S) : Yes / No / Ref. No.", meta.raw_material_tc)
+    ws.cell(row=footer_start + 3, column=1).value = _lbl(
+        "Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :- Yes / No / N.A. / Ref. No:-",
+        meta.mech_elec_func_test,
+    )
+    ws.cell(row=footer_start + 4, column=1).value = _lbl(
+        "Any Other Supporting Documents :- Yes / No / N.A. / Ref . No.",
+        meta.other_supporting_docs,
+    )
+    ws.cell(row=footer_start + 5, column=1).value = _lbl("Next Process :-", meta.next_process)
+    ws.cell(row=footer_start + 6, column=1).value = _lbl("Conclusion:-", meta.conclusion)
+    ws.cell(row=footer_start + 8, column=1).value = _lbl("Vendor Representative :-", meta.vendor_representative)
+    ws.cell(row=footer_start + 8, column=11).value = _lbl("ABB Representative :-", meta.abb_representative)
     qty_vals = [meta.qty_offered, meta.qty_checked, meta.qty_accepted, meta.qty_rejected, meta.qty_rej]
     for q_off, qv in enumerate(qty_vals):
-        if qv:
-            ws.cell(row=footer_start + 8 + q_off, column=10).value = qv
+        q_clean = (qv or "").strip()
+        ws.cell(row=footer_start + 8 + q_off, column=10).value = q_clean or None
 
     # 6. Configure multi-page print setup with repeated rows 1..8
     last_footer_row = footer_start + 12
@@ -621,7 +660,7 @@ def generate_inspection_report_pdf(
     orientation: str = "portrait",
 ) -> None:
     """Generate paginated ReportLab PDF reproducing exact ABB Inspection Report.xls 12-column structure & footer."""
-    rm = report_meta or init_report_metadata_from_drawing(metadata or {})
+    rm = normalize_report_metadata(report_meta) if report_meta else init_report_metadata_from_drawing(metadata or {})
     is_landscape = (orientation or "portrait").strip().lower() == "landscape"
 
     doc = SimpleDocTemplate(
@@ -799,12 +838,11 @@ def generate_inspection_report_pdf(
         if i < len(rows):
             r = rows[i]
             tbl_r = i + 2
-            if r.is_critical:
-                critical_row_styles.append(("BACKGROUND", (0, tbl_r), (0, tbl_r), colors.HexColor("#FEE2E2")))
             if r.not_measurable:
+                nm_txt = (r.not_measurable_text or "").strip() or "Not Measurable"
                 critical_row_styles.append(("SPAN", (8, tbl_r), (12, tbl_r)))
                 critical_row_styles.append(("BACKGROUND", (8, tbl_r), (12, tbl_r), colors.HexColor("#F1F5F9")))
-                act_cells = [Paragraph("Not Measurable", nm_style), "", "", "", ""]
+                act_cells = [Paragraph(html.escape(nm_txt), nm_style), "", "", "", ""]
             else:
                 act_cells = [
                     Paragraph(html.escape(r.actual_dim_1), cell_style),
@@ -827,7 +865,7 @@ def generate_inspection_report_pdf(
 
             table_data.append(
                 [
-                    Paragraph(html.escape(r.sr_no), sr_critical_style if r.is_critical else sr_style),
+                    Paragraph(html.escape(r.sr_no), sr_style),
                     Paragraph(html.escape(r.parameter), cell_style),
                     Paragraph(html.escape(r.specification), cell_style),
                     Paragraph(html.escape(r.tolerance), cell_style),
@@ -864,43 +902,48 @@ def generate_inspection_report_pdf(
     )
     elements.append(main_tbl)
 
-    # Exact Footer Section matching rows 25..37 of Inspection Report.xls
+    # Exact Footer Section matching rows 25..37 of Inspection Report.xls (blank when empty)
+    def _ft(prefix_html: str, val: str) -> Paragraph:
+        v = (val or "").strip()
+        txt = f"{prefix_html} {html.escape(v)}" if v else prefix_html
+        return Paragraph(txt, lbl_style)
+
     footer_rows = [
-        [Paragraph(f"<b>Remarks :-</b> {html.escape(rm.remarks)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Visual :-</b> Acceptable / Non Acceptable. {html.escape(rm.visual_status)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Submission Of Raw Material T.C (S) :</b> Yes / No / Ref. No. {html.escape(rm.raw_material_tc)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :-</b> Yes / No / N.A. / Ref. No:- {html.escape(rm.mech_elec_func_test)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Any Other Supporting Documents :-</b> Yes / No / N.A. / Ref . No. {html.escape(rm.other_supporting_docs)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Next Process :-</b> {html.escape(rm.next_process)}", lbl_style)] + [""] * 14,
-        [Paragraph(f"<b>Conclusion:-</b> {html.escape(rm.conclusion)}", lbl_style)] + [""] * 14,
+        [_ft("<b>Remarks :-</b>", rm.remarks)] + [""] * 14,
+        [_ft("<b>Visual :-</b> Acceptable / Non Acceptable.", rm.visual_status)] + [""] * 14,
+        [_ft("<b>Submission Of Raw Material T.C (S) :</b> Yes / No / Ref. No.", rm.raw_material_tc)] + [""] * 14,
+        [_ft("<b>Report On Mech. Test / Electrical Test / Functional Test . As Per the drg. :-</b> Yes / No / N.A. / Ref. No:-", rm.mech_elec_func_test)] + [""] * 14,
+        [_ft("<b>Any Other Supporting Documents :-</b> Yes / No / N.A. / Ref . No.", rm.other_supporting_docs)] + [""] * 14,
+        [_ft("<b>Next Process :-</b>", rm.next_process)] + [""] * 14,
+        [_ft("<b>Conclusion:-</b>", rm.conclusion)] + [""] * 14,
         [
-            Paragraph(f"<b>Vendor Representative :-</b> {html.escape(rm.vendor_representative)}", lbl_style), "", "", "", "", "", "",
+            _ft("<b>Vendor Representative :-</b>", rm.vendor_representative), "", "", "", "", "", "",
             Paragraph("<b>Qty. Offered (Lot Size)</b>", lbl_style), "",
-            Paragraph(html.escape(rm.qty_offered), cell_style),
-            Paragraph(f"<b>ABB Representative :-</b> {html.escape(rm.abb_representative)}", lbl_style), "", "", "", "",
+            Paragraph(html.escape((rm.qty_offered or "").strip()), cell_style),
+            _ft("<b>ABB Representative :-</b>", rm.abb_representative), "", "", "", "",
         ],
         [
             "", "", "", "", "", "", "",
             Paragraph("<b>Qty Checked as per sampling/I.P. No</b>", lbl_style), "",
-            Paragraph(html.escape(rm.qty_checked), cell_style),
+            Paragraph(html.escape((rm.qty_checked or "").strip()), cell_style),
             "", "", "", "", "",
         ],
         [
             "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Accepted</b>", lbl_style), "",
-            Paragraph(html.escape(rm.qty_accepted), cell_style),
+            Paragraph(html.escape((rm.qty_accepted or "").strip()), cell_style),
             "", "", "", "", "",
         ],
         [
             "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Rejected</b>", lbl_style), "",
-            Paragraph(html.escape(rm.qty_rejected), cell_style),
+            Paragraph(html.escape((rm.qty_rejected or "").strip()), cell_style),
             "", "", "", "", "",
         ],
         [
             "", "", "", "", "", "", "",
             Paragraph("<b>Qty. Rej.:-</b>", lbl_style), "",
-            Paragraph(html.escape(rm.qty_rej), cell_style),
+            Paragraph(html.escape((rm.qty_rej or "").strip()), cell_style),
             "", "", "", "", "",
         ],
     ]

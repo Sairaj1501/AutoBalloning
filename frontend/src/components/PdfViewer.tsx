@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import pdfWorkerCode from "pdfjs-dist/build/pdf.worker.min.mjs?raw";
 import { BBox, DetectionItem } from "../types";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  "pdfjs-dist/build/pdf.worker.min.mjs",
-  import.meta.url
-).toString();
+const pdfWorkerBlobUrl = URL.createObjectURL(
+  new Blob([pdfWorkerCode], { type: "text/javascript" })
+);
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerBlobUrl;
 
 interface PdfViewerProps {
   src: string | File;
@@ -310,7 +311,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                   y1={(cy + uy * r) * scale}
                   x2={(nx - ux * 2.5) * scale}
                   y2={(ny - uy * 2.5) * scale}
-                  stroke={det.is_critical ? "#FF000F" : "#312E81"}
+                  stroke="#312E81"
                   strokeWidth={1.25}
                 />
               );

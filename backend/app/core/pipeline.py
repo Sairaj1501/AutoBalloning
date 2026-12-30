@@ -375,6 +375,7 @@ def rebuild_outputs_after_edit(
             rr.supplier_remark = old.supplier_remark
             rr.abb_remark = old.abb_remark
             rr.not_measurable = old.not_measurable
+            rr.not_measurable_text = old.not_measurable_text or "Not Measurable"
     job.report_rows = rebuilt_rows
 
     out_dir = get_output_dir(job.job_id)
