@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 from typing import List, Optional
@@ -7,7 +8,18 @@ from typing import List, Optional
 from .models import JobRecord
 
 BASE_DIR = Path(__file__).resolve().parents[2]
-STORAGE_DIR = BASE_DIR / "storage"
+
+
+def _resolve_storage_dir() -> Path:
+    env_dir = os.environ.get("AUTOBALLONING_STORAGE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.environ.get("WEBSITE_SITE_NAME") and os.name != "nt" and Path("/home").exists():
+        return Path("/home/autoballoning_storage")
+    return BASE_DIR / "storage"
+
+
+STORAGE_DIR = _resolve_storage_dir()
 UPLOADS_DIR = STORAGE_DIR / "uploads"
 OUTPUTS_DIR = STORAGE_DIR / "outputs"
 JOBS_DIR = STORAGE_DIR / "jobs"

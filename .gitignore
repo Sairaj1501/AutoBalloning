@@ -12,6 +12,7 @@ node_modules/
 # Local ABB engineering PDFs, job records, and generated outputs
 storage/
 *.log
+*.zip
 
 # OS / Editor
 .DS_Store
